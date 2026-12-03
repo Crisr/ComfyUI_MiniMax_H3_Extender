@@ -2629,14 +2629,16 @@ def _sample_h3(
     )
     vram_logged = False
 
-    def callback(step, x0, total_steps):
+    def callback(*args, **kwargs):
         # The first step runs after ComfyUI has staged the weights, so this is
         # the first reading that describes the sampling state, not the idle one.
+        # Forward the signature as-is: this ComfyUI calls (step, x0, x, total),
+        # older builds call (step, x0, total).
         nonlocal vram_logged
         if vram_tag and not vram_logged:
             vram_logged = True
-            _log_vram_state(f"{vram_tag} step {step}")
-        preview_callback(step, x0, total_steps)
+            _log_vram_state(f"{vram_tag} step {args[0] if args else 0}")
+        return preview_callback(*args, **kwargs)
 
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     # DenseRefine: ask every Veda patch on this patcher for the model's own
