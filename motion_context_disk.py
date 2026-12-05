@@ -160,15 +160,24 @@ def _extender_runtime_mode(generation_mode="ref2va", motion_context=True):
     return "ref2va"
 
 
-def _extender_cache_owner_id(owner_id, generation_mode="ref2va", motion_context=True):
+def _extender_cache_owner_id(
+    owner_id, generation_mode="ref2va", motion_context=True, render="normal"
+):
     mode = _extender_runtime_mode(generation_mode, motion_context)
     if mode == "fl2va":
         from .fl2va_engine import cache_owner_id
         return cache_owner_id(owner_id)
+    opsd = str(render or "normal").strip().lower() == "opsd"
     if mode == "ref2va_independent":
         from .ref2va_independent import cache_owner_id
-        return cache_owner_id(owner_id)
-    return f"extender_{_safe_name(owner_id)}"
+        return cache_owner_id(f"{owner_id}_opsd" if opsd else owner_id)
+    return f"extender_{_safe_name(owner_id)}" + ("_opsd" if opsd else "")
+
+
+def _request_render(value):
+    """Normalize a render path sent by a cache route (default: normal)."""
+    from . import opsd_bridge
+    return opsd_bridge.normalize_ref2va_render(value)
 
 
 def _copy_path_to_temp(source, suffix=""):
@@ -5612,7 +5621,7 @@ def _export_live_candidate_preview(
 
 
 
-def _restore_cached_preview_without_decode(owner_id, final_id, generation_mode="ref2va", motion_context=True):
+def _restore_cached_preview_without_decode(owner_id, final_id, generation_mode="ref2va", motion_context=True, render="normal"):
     """
     Rebuild the current full preview using ONLY already cached decoded MP4 blobs.
 
@@ -5624,7 +5633,7 @@ def _restore_cached_preview_without_decode(owner_id, final_id, generation_mode="
     final = _safe_name(final_id)
 
     requested_mode = _extender_runtime_mode(generation_mode, motion_context)
-    cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+    cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
     data_path, manifest_path = _chain_paths(cache_owner)
     if not data_path.exists() or not manifest_path.exists():
         return None
@@ -5824,6 +5833,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             generation_mode = str(body.get("generation_mode") or "ref2va").lower().strip()
             source_motion = _request_bool(body.get("source_motion_context"), True)
             target_motion = _request_bool(body.get("target_motion_context"), True)
+            render = _request_render(body.get("render"))
             clip_entries = body.get("clips") or []
             if not owner_id:
                 return web.json_response({"ok": False, "error": "Missing owner id."}, status=400)
@@ -5832,8 +5842,8 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             if bool(source_motion) == bool(target_motion):
                 return web.json_response({"ok": True, "bootstrapped": False, "found": False, "reason": "same_mode"})
 
-            source_owner = _extender_cache_owner_id(owner_id, "ref2va", source_motion)
-            target_owner = _extender_cache_owner_id(owner_id, "ref2va", target_motion)
+            source_owner = _extender_cache_owner_id(owner_id, "ref2va", source_motion, render)
+            target_owner = _extender_cache_owner_id(owner_id, "ref2va", target_motion, render)
             source_data, source_manifest_path = _chain_paths(source_owner)
             target_data, target_manifest_path = _chain_paths(target_owner)
 
@@ -5893,6 +5903,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 staged_final_dir,
                 generation_mode="ref2va",
                 motion_context=target_motion,
+                ref2va_render=render,
             )
             if staged_final_dir is not None:
                 shutil.rmtree(staged_final_dir, ignore_errors=True)
@@ -5927,6 +5938,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             owner_id = str(body.get("owner_id") or "").strip()
             generation_mode = str(body.get("generation_mode") or "ref2va").lower()
             motion_context = _request_bool(body.get("motion_context"), True)
+            render = _request_render(body.get("render"))
             runtime_mode = _extender_runtime_mode(generation_mode, motion_context)
             clip_index = int(body.get("clip_index", -1))
             clip_id = str(body.get("clip_id") or "").strip()
@@ -5934,7 +5946,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             if not owner_id:
                 return web.json_response({"ok": False, "error": "Missing owner id."}, status=400)
 
-            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
             data_path, manifest_path = _chain_paths(cache_owner)
             manifest = _load_manifest_from_paths(data_path, manifest_path)
             if manifest is None:
@@ -6055,6 +6067,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             owner_id = str(body.get("owner_id") or "").strip()
             generation_mode = str(body.get("generation_mode") or "ref2va").lower()
             motion_context = _request_bool(body.get("motion_context"), True)
+            render = _request_render(body.get("render"))
             runtime_mode = _extender_runtime_mode(generation_mode, motion_context)
             if not owner_id:
                 return web.json_response({"ok": False, "error": "Missing owner id."}, status=400)
@@ -6064,8 +6077,8 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 clip_ids = [str(x) for x in (body.get("clip_ids") or []) if str(x)]
                 if not clip_id or not clip_ids:
                     return web.json_response({"ok": False, "error": "Missing independent Ref2VA clip id/order."}, status=400)
-                from .ref2va_independent import cache_owner_id, drop_cached_ids
-                cache_owner = cache_owner_id(owner_id)
+                from .ref2va_independent import drop_cached_ids
+                cache_owner = _extender_cache_owner_id(owner_id, "ref2va_independent", False, render)
                 data_path, manifest_path = _chain_paths(cache_owner)
                 manifest = _load_manifest_from_paths(data_path, manifest_path)
                 if manifest is None:
@@ -6077,7 +6090,8 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 if target is None or not bool(target.get("computed", False)) or bool(target.get("validated", False)):
                     return web.json_response({"ok": False, "error": "This independent Ref2VA clip is not a discardable computed checkpoint."}, status=400)
                 data_path, manifest_path, manifest = drop_cached_ids(
-                    owner_id, float(manifest.get("fps", FPS)), clip_ids, [clip_id], preserve_preview=True
+                    owner_id, float(manifest.get("fps", FPS)), clip_ids, [clip_id],
+                    preserve_preview=True, render=render,
                 )
                 segments = [dict(x) for x in manifest.get("segments", [])]
                 validated_clip_ids = [
@@ -6228,9 +6242,10 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
             idx = int(clip_index)
             generation_mode = str(request.query.get("mode") or "ref2va").lower()
             motion_context = _request_bool(request.query.get("motion_context"), True)
+            render = _request_render(request.query.get("render"))
             runtime_mode = _extender_runtime_mode(generation_mode, motion_context)
             clip_id = str(request.query.get("clip_id") or "").strip()
-            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
             data_path, manifest_path = _chain_paths(cache_owner)
             manifest = _load_manifest_from_paths(data_path, manifest_path)
             if manifest is None:
@@ -6268,9 +6283,10 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 return web.json_response({"ok": False, "error": "Missing owner id."}, status=400)
             generation_mode = str(body.get("generation_mode") or "ref2va").lower()
             motion_context = _request_bool(body.get("motion_context"), True)
+            render = _request_render(body.get("render"))
             runtime_mode = _extender_runtime_mode(generation_mode, motion_context)
             clip_id = str(body.get("clip_id") or "").strip()
-            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
             data_path, manifest_path = _chain_paths(cache_owner)
             manifest = _load_manifest_from_paths(data_path, manifest_path)
             if manifest is None:
@@ -6340,7 +6356,8 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 try:
                     generation_mode = str(body.get("generation_mode") or "ref2va").lower()
                     motion_context = _request_bool(body.get("motion_context"), True)
-                    cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+                    render = _request_render(body.get("render"))
+                    cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
                     data_path, manifest_path = _chain_paths(cache_owner)
                     manifest = _load_manifest_from_paths(data_path, manifest_path)
                     if manifest is not None:
@@ -6375,8 +6392,11 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
         try:
             generation_mode = str(request.query.get("mode") or "ref2va").lower()
             motion_context = _request_bool(request.query.get("motion_context"), True)
+            render = str(request.query.get("render") or "normal").lower()
             runtime_mode = _extender_runtime_mode(generation_mode, motion_context)
-            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+            cache_owner = _extender_cache_owner_id(
+                owner_id, generation_mode, motion_context, render
+            )
             data_path, manifest_path = _chain_paths(cache_owner)
             if not data_path.exists() or not manifest_path.exists():
                 return web.json_response({"found": False})
@@ -6466,7 +6486,8 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
         try:
             generation_mode = str(request.query.get("mode") or "ref2va").lower()
             motion_context = _request_bool(request.query.get("motion_context"), True)
-            restored = _restore_cached_preview_without_decode(owner_id, final_id, generation_mode, motion_context)
+            render = _request_render(request.query.get("render"))
+            restored = _restore_cached_preview_without_decode(owner_id, final_id, generation_mode, motion_context, render)
             if restored is None:
                 return web.json_response({"found": False})
 
@@ -6475,7 +6496,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 restored["fps"],
                 "temp",
             )
-            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context)
+            cache_owner = _extender_cache_owner_id(owner_id, generation_mode, motion_context, render)
             data_path, manifest_path = _chain_paths(cache_owner)
             manifest = _load_manifest_from_paths(data_path, manifest_path)
             restored_segments = list(manifest.get("segments", []) if manifest else [])[:int(restored["clip_count"])]

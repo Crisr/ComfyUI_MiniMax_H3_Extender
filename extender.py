@@ -2489,6 +2489,8 @@ def _make_ref2va_conditioning(
     active_video_slots,
     active_audio_slots=None,
     audio_native_offset: int = 0,
+    opsd=None,
+    opsd_bundle=None,
 ):
     latent = _empty_av_latent(width, height, frame_count)
     resolved_prompt = _remap_numbered_tags(
@@ -2498,11 +2500,18 @@ def _make_ref2va_conditioning(
         active_audio_slots=active_audio_slots,
         audio_native_offset=audio_native_offset,
     )
+    if opsd is not None:
+        clip = opsd.prepare_clip(clip, opsd_bundle)
     tokens = clip.tokenize(resolved_prompt, minimax_ref_items=ref_items)
     cond = clip.encode_from_tokens_scheduled(tokens)
     if ref_blocks:
+        blocks = (
+            opsd.tag(cond, ref_blocks, opsd_bundle)
+            if opsd is not None
+            else ref_blocks
+        )
         cond = node_helpers.conditioning_set_values(
-            cond, {"minimax_refs": ref_blocks}
+            cond, {"minimax_refs": blocks}
         )
     return cond, latent
 
@@ -2868,6 +2877,7 @@ def _refine_ref2va_sample(
     protection_source_latent=None, protection_settings=None,
     protection_source_id=None, protection_source_index=None,
     refine_upscaler="learned", dense_attention=False,
+    opsd=None, opsd_bundle=None,
 ):
     """Direct upscale+refine; returns the sole final sample and refine trim."""
     _refine_progress(owner, clip_index, clip_count, f"Latent upscale clip {clip_index + 1}/{clip_count}")
@@ -2882,6 +2892,8 @@ def _refine_ref2va_sample(
         clip_ref_items, clip_ref_blocks, clip_picture_slots, clip_video_slots,
         active_audio_slots=selected_audio_slots,
         audio_native_offset=audio_native_offset,
+        opsd=opsd,
+        opsd_bundle=opsd_bundle,
     )
     refine_trim = None
     protection_active = bool(
@@ -3754,13 +3766,53 @@ def _motion_context_from_project_payload(project_payload):
     return True if value is None else bool(value)
 
 
-def _project_cache_owner_id(owner_id, generation_mode="ref2va", motion_context=True):
+def _project_cache_owner_id(
+    owner_id,
+    generation_mode="ref2va",
+    motion_context=True,
+    ref2va_render="normal",
+):
     mode = _normalize_generation_mode(generation_mode)
+    owner_id = _render_cache_owner(owner_id, ref2va_render if mode != "fl2va" else "normal")
     if mode == "fl2va":
         return _fl2va_cache_owner_id(owner_id)
     if not bool(motion_context):
         return _ref2va_independent_cache_owner_id(owner_id)
     return f"extender_{_safe_name(owner_id)}"
+
+
+def _start_ref2va_render(raw, generation_mode="ref2va"):
+    """Resolve the REF2VA render path and open an OPSD session if selected.
+
+    FL2VA always renders on the normal path. The OPSD node and adapter are
+    resolved here, before any clip is sampled, so a missing install fails fast.
+    """
+    if _normalize_generation_mode(generation_mode) == "fl2va":
+        return "normal", None
+    from . import opsd_bridge
+
+    render = opsd_bridge.normalize_ref2va_render(raw)
+    return render, opsd_bridge.session_for_render(render)
+
+
+def _render_cache_owner(owner_id, ref2va_render="normal"):
+    """Keep OPSD renders in their own physical cache, beside the normal one."""
+    owner_id = str(owner_id)
+    from . import opsd_bridge
+
+    if opsd_bridge.normalize_ref2va_render(ref2va_render) != opsd_bridge.OPSD:
+        return owner_id
+    return f"{owner_id}{opsd_bridge.CACHE_SUFFIX}"
+
+
+def _ref2va_render_from_project_payload(project_payload):
+    extender = project_payload.get("extender", {}) if isinstance(project_payload, dict) else {}
+    value = extender.get("ref2va_render") if isinstance(extender, dict) else None
+    if value is None:
+        settings = extender.get("settings", {}) if isinstance(extender, dict) else {}
+        if isinstance(settings, dict):
+            value = settings.get("ref2va_render")
+    return value or "normal"
 
 
 def _causal_lineage_from_project_payload(project_payload):
@@ -3905,7 +3957,12 @@ def _project_cache_snapshot(owner_id, project_payload):
     generation_mode = _generation_mode_from_project_payload(project_payload)
     motion_context = _motion_context_from_project_payload(project_payload)
     random_access = generation_mode == "fl2va" or (generation_mode == "ref2va" and not motion_context)
-    cache_owner = _project_cache_owner_id(owner_id, generation_mode, motion_context)
+    cache_owner = _project_cache_owner_id(
+        owner_id,
+        generation_mode,
+        motion_context,
+        ref2va_render=_ref2va_render_from_project_payload(project_payload),
+    )
     data_path, manifest_path = _chain_paths(cache_owner)
     if not data_path.exists() or not manifest_path.exists():
         return None
@@ -4450,10 +4507,13 @@ def _replace_cache_transaction(
     new_final_video_dir=None,
     generation_mode="ref2va",
     motion_context=True,
+    ref2va_render="normal",
 ):
     mode = _normalize_generation_mode(generation_mode)
     random_access = mode == "fl2va" or (mode == "ref2va" and not bool(motion_context))
-    cache_owner = _project_cache_owner_id(owner_id, mode, motion_context)
+    cache_owner = _project_cache_owner_id(
+        owner_id, mode, motion_context, ref2va_render=ref2va_render
+    )
     target_data, target_manifest = _chain_paths(cache_owner)
     target_preview = _decoded_preview_cache_path(target_data)
     target_preview_video = _decoded_preview_video_cache_path(target_data)
@@ -4866,7 +4926,8 @@ def _import_project_archive(owner_id, archive_path):
                     else ("ref2va_independent" if not motion_context else "ref2va")
                 )
                 imported_manifest["owner_id"] = _project_cache_owner_id(
-                    owner_id, generation_mode, motion_context
+                    owner_id, generation_mode, motion_context,
+                    ref2va_render=_ref2va_render_from_project_payload(project_payload),
                 )
                 imported_manifest["imported_at"] = time.time()
                 imported_manifest["updated_at"] = time.time()
@@ -5000,6 +5061,7 @@ def _import_project_archive(owner_id, archive_path):
                 ),
                 generation_mode=generation_mode,
                 motion_context=motion_context,
+                ref2va_render=_ref2va_render_from_project_payload(project_payload),
             )
 
             # Portable .ext projects are intentionally single-mode/context. The frontend
@@ -5028,6 +5090,27 @@ def _import_project_archive(owner_id, archive_path):
                     print(
                         f"[WARNING] MiniMax H3 Extender: could not clear stale {label} "
                         f"cache while loading project: {exc}"
+                    )
+
+            # A portable project carries one render chain only. Clear the other
+            # REF2VA render chain so a later RENDER toggle cannot resurrect
+            # clips that belong to a different project.
+            if generation_mode == "ref2va":
+                current_render = str(
+                    _ref2va_render_from_project_payload(project_payload)
+                ).strip().lower()
+                other_render = "normal" if current_render == "opsd" else "opsd"
+                try:
+                    _replace_cache_transaction(
+                        owner_id,
+                        generation_mode=generation_mode,
+                        motion_context=motion_context,
+                        ref2va_render=other_render,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[WARNING] MiniMax H3 Extender: could not clear stale "
+                        f"{other_render} Ref2VA render cache while loading project: {exc}"
                     )
 
             if generation_mode == "fl2va" and imported_manifest is not None and continuity_restore:
@@ -5415,6 +5498,13 @@ class MiniMaxH3Extender:
             "protection_late_lock_slots": (
                 ["both", "capstone", "keystone"],
                 {"default": "both", "tooltip": "Which slot Late Lock opens before protection_late_step. 'capstone' keeps the keystone locked for the whole pass, so the pose stays free."},
+            ),
+            # Appended after every other widget, for the same positional
+            # compatibility reason. Only REF2VA reads it; FL2VA forces
+            # "normal". "opsd" swaps in the optional CodecOPSD sampling path.
+            "ref2va_render": (
+                ["normal", "opsd"],
+                {"default": "normal", "tooltip": "REF2VA render path. 'normal' keeps the current sampler. 'opsd' uses the optional H3 CodecOPSD sparse-attention path and its adapter. FL2VA always uses 'normal'."},
             ),
         }
 
@@ -6314,6 +6404,7 @@ class MiniMaxH3Extender:
         protection_noise_fade="auto",
         protection_audio_feather=0,
         protection_late_lock_slots="both",
+        ref2va_render="normal",
         prompt_pack=None,
         ref_pack=None,
         unique_id=None,
@@ -6322,6 +6413,9 @@ class MiniMaxH3Extender:
     ):
         generation_mode = _normalize_generation_mode(generation_mode)
         motion_context = bool(motion_context)
+        ref2va_render, opsd_session = _start_ref2va_render(
+            ref2va_render, generation_mode
+        )
         refine_enabled = bool(refine_enabled)
         refine_scale = max(1.0, min(2.0, float(refine_scale)))
         refine_steps = max(1, int(refine_steps))
@@ -6465,9 +6559,14 @@ class MiniMaxH3Extender:
                 refine_upscaler=refine_upscaler,
                 color_match=color_match_spec,
                 dense_refine_enabled=dense_refine_enabled,
+                render=ref2va_render,
+                opsd=opsd_session,
             )
 
-        data_path, manifest_path, manifest = _manifest_for_extender(owner, FPS)
+        # OPSD renders live in their own physical chain. The normal path keeps
+        # its existing owner id, so old caches and projects restore unchanged.
+        cache_owner = _render_cache_owner(owner, ref2va_render)
+        data_path, manifest_path, manifest = _manifest_for_extender(cache_owner, FPS)
 
         # If cards were removed, trim the physical cache immediately.
         if len(manifest.get("segments", [])) > len(clips):
@@ -6721,6 +6820,11 @@ class MiniMaxH3Extender:
         # the much larger Qwen RGB presentation frames for every duration.
         prepared_image_blocks = None
         prepared_video_blocks_by_frame_count = {}
+        # CodecOPSD keeps its own shared bundle: its blocks must stay paired
+        # with the masks their encoder produced, so the normal block cache
+        # above cannot be reused on the OPSD path.
+        opsd_shared_bundle = None
+        opsd_shared_frame_count = None
 
         disk_join = MiniMaxH3MotionContextDiskJoin()
         motion = MiniMaxH3MotionContextRAM()
@@ -6836,7 +6940,7 @@ class MiniMaxH3Extender:
                     run_mode=str(run_mode),
                     fps=float(FPS),
                     previous_cache=previous_handle,
-                    unique_id=f"extender_{owner}",
+                    unique_id=f"extender_{cache_owner}",
                 )
                 previous_handle = result[0]
                 previous_proxy = result[1]
@@ -6891,7 +6995,7 @@ class MiniMaxH3Extender:
                     run_mode=str(run_mode),
                     fps=float(FPS),
                     previous_cache=previous_handle,
-                    unique_id=f"extender_{owner}",
+                    unique_id=f"extender_{cache_owner}",
                     reuse_existing=True,
                 )
                 previous_handle = result[0]
@@ -7010,7 +7114,58 @@ class MiniMaxH3Extender:
                     f"MiniMax H3 supports at most {MAX_MIXED_REF_ITEMS}."
                 )
 
-            if local_visual:
+            opsd_bundle = None
+            if opsd_session is not None:
+                # CodecOPSD needs a keep mask for every visual reference, and a
+                # mask is only valid for the encoder that produced its blocks.
+                # Local refs therefore get a fresh bundle; shared refs cache one
+                # bundle per prepared frame count.
+                opsd_bundle = None
+                if local_visual:
+                    opsd_bundle = opsd_session.prepare_refs(
+                        vae,
+                        lambda ref_vae: _prepare_shared_refs(
+                            ref_vae,
+                            audio_vae,
+                            resolved_width,
+                            resolved_height,
+                            str(ref_image_size),
+                            clip_refs,
+                            ref_videos=clip_ref_videos,
+                            ref_video_fps=clip_ref_video_fps,
+                            ref_video_audios=clip_ref_video_audios,
+                            standalone_audio_count=0,
+                            frame_count=frame_count,
+                        ),
+                    )
+                else:
+                    if (
+                        opsd_shared_bundle is None
+                        or (active_ref_video_count and opsd_shared_frame_count != frame_count)
+                    ):
+                        opsd_shared_bundle = opsd_session.prepare_refs(
+                            vae,
+                            lambda ref_vae: _prepare_shared_refs(
+                                ref_vae,
+                                audio_vae,
+                                resolved_width,
+                                resolved_height,
+                                str(ref_image_size),
+                                refs,
+                                ref_videos=ref_videos,
+                                ref_video_fps=ref_video_fps,
+                                ref_video_audios=ref_video_audios,
+                                standalone_audio_count=0,
+                                frame_count=frame_count,
+                            ),
+                        )
+                        opsd_shared_frame_count = frame_count
+                    opsd_bundle = opsd_shared_bundle
+                clip_base_items = opsd_bundle.ref_items
+                clip_base_blocks = opsd_bundle.ref_blocks
+                clip_picture_slots = opsd_bundle.picture_slots
+                clip_video_slots = opsd_bundle.video_slots
+            elif local_visual:
                 # Beta path: only clips that own local image/video refs rebuild
                 # visual conditioning. Clips without locals keep the optimized
                 # global-reference cache unchanged.
@@ -7094,6 +7249,10 @@ class MiniMaxH3Extender:
             clip_model, clip_text_encoder = _apply_per_clip_loras(
                 self, model, clip, cfg.get("loras"), i
             )
+            if opsd_session is not None:
+                # One adapter load per run; the patch survives every clone
+                # (protection wrapper, refine) because it is a wrapper.
+                clip_model = opsd_session.patch(clip_model)
 
             positive, latent = _make_ref2va_conditioning(
                 clip_text_encoder,
@@ -7108,6 +7267,8 @@ class MiniMaxH3Extender:
                 clip_video_slots,
                 active_audio_slots=selected_audio_slots,
                 audio_native_offset=audio_native_offset,
+                opsd=opsd_session,
+                opsd_bundle=opsd_bundle,
             )
 
             trim_frames = None
@@ -7273,6 +7434,8 @@ class MiniMaxH3Extender:
                     protection_source_index=(
                         source_index if protection_active else None
                     ),
+                    opsd=opsd_session,
+                    opsd_bundle=opsd_bundle,
                 )
                 del first_pass
                 del protection_source_latent
@@ -7286,7 +7449,7 @@ class MiniMaxH3Extender:
                 run_mode=str(run_mode),
                 fps=float(FPS),
                 previous_cache=previous_handle,
-                unique_id=f"extender_{owner}",
+                unique_id=f"extender_{cache_owner}",
                 generation_clip_id=cfg["id"],
                 computed=(str(run_mode) == "full_batch"),
                 generation_seed=cfg["seed"],

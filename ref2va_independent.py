@@ -348,11 +348,14 @@ def set_validation(owner_id, fps, clip_ids, validation_by_id, run_mode="full_bat
     return handle, manifest
 
 
-def drop_cached_ids(owner_id, fps, clip_ids, drop_ids, preserve_preview=False):
+def drop_cached_ids(owner_id, fps, clip_ids, drop_ids, preserve_preview=False, render="normal"):
     from . import motion_context_disk as d
     from . import fl2va_engine as f
 
     drop = {str(x) for x in (drop_ids or []) if str(x)}
+    # The OPSD render path stores its clips under a distinct cache owner.
+    if str(render or "normal").strip().lower() == "opsd":
+        owner_id = f"{owner_id}_opsd"
     data_path, manifest_path, manifest = sync_manifest(owner_id, fps, clip_ids)
     if not drop:
         return data_path, manifest_path, manifest
@@ -630,16 +633,21 @@ def run(
     refine_upscaler="learned",
     color_match=None,
     dense_refine_enabled=False,
+    render="normal",
+    opsd=None,
 ):
     """Execute Ref2VA with no Motion Context and random-access clip caches."""
     from . import extender as e
     from . import motion_context_disk as d
 
+    # OPSD renders keep their own physical chain, next to the normal chain.
+    cache_owner = e._render_cache_owner(owner, render)
+
     sample_sigmas = e._resolve_sample_sigmas(sigmas, denoise)
     color_match_spec = d._normalize_color_match(color_match)
 
     clip_ids = [str(cfg.get("id") or f"clip_{i + 1}") for i, cfg in enumerate(clips)]
-    data_path, manifest_path, manifest = sync_manifest(owner, e.FPS, clip_ids)
+    data_path, manifest_path, manifest = sync_manifest(cache_owner, e.FPS, clip_ids)
 
     refs = e._parse_refs_json(refs_json)
     external_ref_pack = e._normalize_external_ref_pack(ref_pack)
@@ -704,7 +712,7 @@ def run(
         if geometry_changed or settings_changed:
             previous_cache_resolution = dict(cache_resolution) if cache_resolution else None
             data_path, manifest_path, manifest = drop_cached_ids(
-                owner, e.FPS, clip_ids, clip_ids
+                cache_owner, e.FPS, clip_ids, clip_ids
             )
             for cfg in clips:
                 cfg["validated"] = False
@@ -726,7 +734,7 @@ def run(
             external_prompt_pack.get("source") or "External prompt pack",
         )
 
-    data_path, manifest_path, manifest = sync_manifest(owner, e.FPS, clip_ids)
+    data_path, manifest_path, manifest = sync_manifest(cache_owner, e.FPS, clip_ids)
     manifest = dict(manifest)
     manifest["extender_refs_signature"] = refs_signature
     manifest["extender_ref_ids"] = [ref.get("id") if isinstance(ref, dict) else None for ref in refs]
@@ -770,6 +778,8 @@ def run(
     prepared_ref_frame_count = None
     prepared_image_blocks = None
     prepared_video_blocks_by_frame_count = {}
+    opsd_shared_bundle = None
+    opsd_shared_frame_count = None
 
     generated = []
     statuses = []
@@ -829,7 +839,7 @@ def run(
                 f"Checking Ref2VA independent checkpoint {i + 1}/{len(clips)}",
             )
             manifest, _cache_info = cache_full_batch_plan(
-                owner,
+                cache_owner,
                 float(e.FPS),
                 clip_ids,
                 clip_id,
@@ -911,7 +921,54 @@ def run(
                 f"MiniMax H3 supports at most {e.MAX_MIXED_REF_ITEMS}."
             )
 
-        if local_visual:
+        opsd_bundle = None
+        if opsd is not None:
+            if local_visual:
+                opsd_bundle = opsd.prepare_refs(
+                    vae,
+                    lambda ref_vae: e._prepare_shared_refs(
+                        ref_vae,
+                        audio_vae,
+                        resolved_width,
+                        resolved_height,
+                        str(ref_image_size),
+                        clip_refs,
+                        ref_videos=clip_ref_videos,
+                        ref_video_fps=clip_ref_video_fps,
+                        ref_video_audios=clip_ref_video_audios,
+                        standalone_audio_count=0,
+                        frame_count=frame_count,
+                    ),
+                )
+            else:
+                needs_ref_prepare = (
+                    opsd_shared_bundle is None
+                    or (active_ref_video_count and opsd_shared_frame_count != frame_count)
+                )
+                if needs_ref_prepare:
+                    opsd_shared_bundle = opsd.prepare_refs(
+                        vae,
+                        lambda ref_vae: e._prepare_shared_refs(
+                            ref_vae,
+                            audio_vae,
+                            resolved_width,
+                            resolved_height,
+                            str(ref_image_size),
+                            refs,
+                            ref_videos=ref_videos,
+                            ref_video_fps=ref_video_fps,
+                            ref_video_audios=ref_video_audios,
+                            standalone_audio_count=0,
+                            frame_count=frame_count,
+                        ),
+                    )
+                    opsd_shared_frame_count = frame_count
+                opsd_bundle = opsd_shared_bundle
+            clip_base_items = opsd_bundle.ref_items
+            clip_base_blocks = opsd_bundle.ref_blocks
+            clip_picture_slots = opsd_bundle.picture_slots
+            clip_video_slots = opsd_bundle.video_slots
+        elif local_visual:
             clip_base_items, clip_base_blocks, clip_picture_slots, clip_video_slots = e._prepare_shared_refs(
                 vae,
                 audio_vae,
@@ -991,6 +1048,8 @@ def run(
         clip_model, clip_text_encoder = e._apply_per_clip_loras(
             extender_instance, model, clip, cfg.get("loras"), i
         )
+        if opsd is not None:
+            clip_model = opsd.patch(clip_model)
         positive, latent = e._make_ref2va_conditioning(
             clip_text_encoder,
             vae,
@@ -1004,6 +1063,8 @@ def run(
             clip_video_slots,
             active_audio_slots=selected_audio_slots,
             audio_native_offset=audio_native_offset,
+            opsd=opsd,
+            opsd_bundle=opsd_bundle,
         )
 
         first_visible_offset = 0
@@ -1070,11 +1131,12 @@ def run(
                 refine_upscaler=refine_upscaler,
                 dense_attention=dense_refine_enabled,
                 external_sigmas=sigmas, motion=None, previous_refined_proxy=None,
+                opsd=opsd, opsd_bundle=opsd_bundle,
             )
             del first_pass
 
         _handle, _proxy, manifest, cache_status, _cache_mb = store_segment(
-            owner,
+            cache_owner,
             float(e.FPS),
             clip_ids,
             i,
@@ -1098,7 +1160,7 @@ def run(
                 f"Caching Ref2VA independent clip {i + 1}/{len(clips)}",
             )
             manifest, _cache_info = cache_full_batch_plan(
-                owner,
+                cache_owner,
                 float(e.FPS),
                 clip_ids,
                 clip_id,
@@ -1131,7 +1193,7 @@ def run(
         for i, cfg in enumerate(clips)
     }
     previous_handle, final_manifest = set_validation(
-        owner, e.FPS, clip_ids, validation_by_id, run_mode=str(run_mode)
+        cache_owner, e.FPS, clip_ids, validation_by_id, run_mode=str(run_mode)
     )
 
     if str(run_mode) == "full_batch":

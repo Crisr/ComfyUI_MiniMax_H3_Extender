@@ -21,6 +21,7 @@ APPENDED_WIDGETS = (
     "protection_noise_fade",
     "protection_audio_feather",
     "protection_late_lock_slots",
+    "ref2va_render",
 )
 
 

@@ -190,6 +190,19 @@ function validationStateKey(modeOrState = "ref2va", motionContext = null) {
     return motion ? "ref2va_motion" : "ref2va_independent";
 }
 
+// REF2VA has two render paths. OPSD is opt-in and never changes the default.
+function normalizeRef2vaRender(raw) {
+    return String(raw ?? "normal").trim().toLowerCase() === "opsd" ? "opsd" : "normal";
+}
+
+function renderButtonLabel(render) {
+    return normalizeRef2vaRender(render) === "opsd" ? "RENDER: OPSD" : "RENDER: NORMAL";
+}
+
+function renderButtonEnabled(mode) {
+    return String(mode ?? "ref2va").trim().toLowerCase() !== "fl2va";
+}
+
 // Validation and reference semantics are user-controlled. The Extender never
 // associates Ref N with Clip N and never decides which clip a reference edit
 // invalidates. Existing validation flags stay exactly as the user left them.
@@ -559,6 +572,7 @@ async function persistLocalRefInvalidation(node, runtime, clipIndex, validatedSt
                 owner_id: String(node?.id ?? ""),
                 generation_mode: generationMode,
                 motion_context: runtime?.state?.motion_context !== false,
+                render: normalizeRef2vaRender(runtime?.state?.ref2va_render),
                 clip_index: index,
                 clip_id: String(runtime?.state?.clips?.[index]?.id || ""),
                 validated: Boolean(validatedState),
@@ -1292,6 +1306,7 @@ function parseState(raw) {
             version: 2,
             generation_mode: generationMode,
             motion_context: motionContext,
+            ref2va_render: normalizeRef2vaRender(payload?.ref2va_render),
             causal_lineage: causalLineage,
             load_token: String(payload?.project_load_token || ""),
             prompt_pack_signature: String(payload?.prompt_pack_signature || ""),
@@ -1317,6 +1332,7 @@ function parseState(raw) {
         version: 2,
         generation_mode: "ref2va",
         motion_context: true,
+        ref2va_render: "normal",
         causal_lineage: ref2vaClips.map((clip) => String(clip.id)),
         load_token: "",
         prompt_pack_signature: "",
@@ -1337,6 +1353,7 @@ function serializeState(state) {
         version: 2,
         generation_mode: mode,
         motion_context: state?.motion_context !== false,
+        ref2va_render: normalizeRef2vaRender(state?.ref2va_render),
         causal_lineage: Array.isArray(state?.causal_lineage) ? state.causal_lineage.map(String) : [],
         clips: state.clips,
         mode_clips: {
@@ -1366,6 +1383,7 @@ function serializeProjectState(state) {
         version: 2,
         generation_mode: mode,
         motion_context: state?.motion_context !== false,
+        ref2va_render: normalizeRef2vaRender(state?.ref2va_render),
         causal_lineage: Array.isArray(state?.causal_lineage) ? state.causal_lineage.map(String) : [],
         clips: state.clips,
     };
@@ -1453,6 +1471,13 @@ async function restoreCacheState(node, runtime) {
         params.set("owner_id", String(node.id));
         params.set("mode", String(runtime.state?.generation_mode || getWidget(node, "generation_mode")?.value || "ref2va"));
         params.set("motion_context", runtime.state?.motion_context === false ? "false" : "true");
+        params.set(
+            "render",
+            normalizeRef2vaRender(
+                runtime.state?.ref2va_render
+                ?? getWidget(node, "ref2va_render")?.value
+            )
+        );
         const response = await fetch(
             api.apiURL("/h3_extender/cache_state?" + params.toString())
         );
@@ -1559,6 +1584,7 @@ async function discardComputedClip(node, runtime, clipIndex) {
             owner_id: String(node.id),
             generation_mode: generationMode,
             motion_context: runtime.state?.motion_context !== false,
+            render: normalizeRef2vaRender(runtime.state?.ref2va_render),
             clip_index: index,
             clip_id: String(clip.id || ""),
             clip_ids: (runtime.state?.clips || []).map((item) => String(item?.id || "")),
@@ -1699,11 +1725,83 @@ function refinedResolutionFromBase(width, height, scale) {
     };
 }
 
+function currentBaseResolution(node, runtime) {
+    // Return the base resolution the backend will actually use, or null when
+    // it cannot be known before the run.
+    //
+    // Auto mode ignores the width/height widgets except when there is no
+    // reference to guide it: the server resolves the base from the reference
+    // image (it can also probe that image's file for its dimensions). Using the
+    // widgets as a guess made the label claim a size the run never produced.
+    const mode = String(getWidget(node, "resolution_mode")?.value || "auto_from_ref");
+    const widthWidget = Number(getWidget(node, "width")?.value || 0);
+    const heightWidget = Number(getWidget(node, "height")?.value || 0);
+
+    const sourceWorking = continueVideoWorkingResolution(
+        runtime,
+        activeContinueVideoDescriptor(runtime),
+    );
+    if (sourceWorking?.compatible) {
+        return { width: Number(sourceWorking.width), height: Number(sourceWorking.height) };
+    }
+
+    if (mode === "manual") {
+        return widthWidget > 0 && heightWidget > 0
+            ? { width: widthWidget, height: heightWidget }
+            : null;
+    }
+
+    if (!hasAutoResolutionGuide(runtime)) {
+        // Auto without a guide is the manual fallback, exactly like the backend.
+        return widthWidget > 0 && heightWidget > 0
+            ? { width: widthWidget, height: heightWidget }
+            : null;
+    }
+
+    const flGuide = runtime?.state?.generation_mode === "fl2va"
+        ? dimensionsFromFl2vaKeyframe(runtime)
+        : null;
+    const guideRef = runtime?.state?.generation_mode === "fl2va"
+        ? null
+        : currentGuideRefNumber(runtime);
+    let source = flGuide || (guideRef != null ? dimensionsFromInternalRef(runtime, guideRef) : null);
+    if (!source && runtime?.guideSourceWidth > 0 && runtime?.guideSourceHeight > 0) {
+        // The server reported the guide's true dimensions after a run.
+        source = {
+            width: Number(runtime.guideSourceWidth),
+            height: Number(runtime.guideSourceHeight),
+        };
+    }
+
+    if (source) {
+        const resolved = autoResolutionFromDimensions(
+            source.width,
+            source.height,
+            Number(getWidget(node, "megapixels")?.value ?? DEFAULT_MEGAPIXELS),
+        );
+        if (resolved) return resolved;
+    }
+
+    const resolvedW = Number(runtime?.resolvedWidth || 0);
+    const resolvedH = Number(runtime?.resolvedHeight || 0);
+    if (resolvedW > 0 && resolvedH > 0) {
+        return { width: resolvedW, height: resolvedH };
+    }
+    // A guide exists but its size is unknown until the server reads it. Never
+    // fall back to the manual widgets here: the server will ignore them.
+    return null;
+}
+
 function currentRefineTargetResolution(node, runtime) {
-    const width = Number(getWidget(node, "width")?.value || runtime?.resolvedWidth || runtime?.expectedResolution?.width || 0);
-    const height = Number(getWidget(node, "height")?.value || runtime?.resolvedHeight || runtime?.expectedResolution?.height || 0);
-    if (!(width > 0) || !(height > 0)) return null;
-    return refinedResolutionFromBase(width, height, Number(runtime?.refineScaleWidget?.value ?? 1.5));
+    const base = currentBaseResolution(node, runtime);
+    if (!base) return null;
+    const refineOn = boolValue(getWidget(node, "refine_enabled")?.value, false);
+    if (!refineOn) return { width: base.width, height: base.height };
+    return refinedResolutionFromBase(
+        base.width,
+        base.height,
+        Number(runtime?.refineScaleWidget?.value ?? 1.5),
+    );
 }
 
 function autoResolutionFromDimensions(srcWidth, srcHeight, megapixels) {
@@ -2719,6 +2817,7 @@ async function bootstrapRef2vaMotionToggleCache(node, runtime, nextMotionContext
         generation_mode: "ref2va",
         source_motion_context: runtime.state?.motion_context !== false,
         target_motion_context: nextMotionContext !== false,
+        render: normalizeRef2vaRender(runtime.state?.ref2va_render),
         clips: (runtime.state?.clips || []).map((clip) => ({
             id: String(clip?.id || ""),
             validated: Boolean(clip?.validated),
@@ -2781,6 +2880,19 @@ function persistentGenerationMode(node, raw = "") {
     return widgetMode === "fl2va" ? "fl2va" : "ref2va";
 }
 
+function persistentRef2vaRender(raw = "", widgetValue = null) {
+    // clips_json is preferred because custom DOM toggles always update it, even
+    // when the hidden native widget has not been captured by the workflow yet.
+    try {
+        const payload = JSON.parse(raw || "{}");
+        const explicit = Array.isArray(payload) ? undefined : payload?.ref2va_render;
+        if (explicit !== undefined && explicit !== null && String(explicit).trim() !== "") {
+            return normalizeRef2vaRender(explicit);
+        }
+    } catch (_) {}
+    return normalizeRef2vaRender(widgetValue);
+}
+
 function captureNativeWorkflowState(node, runtime = null) {
     // Custom DOM buttons mutate hidden native widgets on `click`, but Nodes 2.0
     // captures normal UI edits on the preceding `mouseup`. Without an explicit
@@ -2829,6 +2941,9 @@ function updateHidden(node, runtime) {
     }
     if (runtime.motionContextWidget) {
         runtime.motionContextWidget.value = runtime.state?.motion_context !== false;
+    }
+    if (runtime.ref2vaRenderWidget) {
+        runtime.ref2vaRenderWidget.value = normalizeRef2vaRender(runtime.state?.ref2va_render);
     }
     notifyWorkflowChanged(node, runtime);
 }
@@ -4700,6 +4815,7 @@ async function openClipColorEditor(node, runtime, clipIndex) {
     params.set("clip_id", String(runtime.state?.clips?.[clipIndex]?.id || ""));
     params.set("mode", String(runtime.state?.generation_mode || "ref2va"));
     params.set("motion_context", runtime.state?.motion_context === false ? "false" : "true");
+    params.set("render", normalizeRef2vaRender(runtime.state?.ref2va_render));
 
     let payload;
     try {
@@ -4895,6 +5011,7 @@ async function openClipColorEditor(node, runtime, clipIndex) {
                     clip_id: String(clip?.id || ""),
                     generation_mode: String(runtime.state?.generation_mode || "ref2va"),
                     motion_context: runtime.state?.motion_context !== false,
+                    render: normalizeRef2vaRender(runtime.state?.ref2va_render),
                     adjustment: normalizeColorAdjustment(adjustment),
                 }),
             });
@@ -5003,6 +5120,7 @@ function collectProjectPayload(node, runtime) {
             class_name: TARGET,
             generation_mode: String(runtime.state?.generation_mode || getWidget(node, "generation_mode")?.value || "ref2va"),
             motion_context: runtime.state?.motion_context !== false,
+            ref2va_render: normalizeRef2vaRender(runtime.state?.ref2va_render),
             node_title: String(node?.title || "MiniMax H3 Extender"),
             settings,
             resolution: {
@@ -6109,6 +6227,16 @@ function render(node, runtime) {
             ? "Independent Ref2VA clips: no Motion Context; reruns and edits stay targeted"
             : "Causal Ref2VA chain: each clip receives Motion Context from the previous clip";
     }
+    if (runtime.renderButton) {
+        runtime.renderButton.textContent = renderButtonLabel(state.ref2va_render);
+        runtime.renderButton.disabled = !renderButtonEnabled(state.generation_mode) || projectBusy(runtime);
+        runtime.renderButton.style.opacity = runtime.renderButton.disabled ? ".45" : "1";
+        runtime.renderButton.title = renderButtonEnabled(state.generation_mode)
+            ? (normalizeRef2vaRender(state.ref2va_render) === "opsd"
+                ? "OPSD render path: H3 CodecOPSD Reference to Video sampling"
+                : "Normal render path: built-in Ref2VA sampling")
+            : "OPSD is available in REF2VA only";
+    }
     const refineOn = boolValue(runtime.refineEnabledWidget?.value, false);
     const denseRefineOn = boolValue(runtime.denseRefineEnabledWidget?.value, false);
     const refineUiBusy = projectBusy(runtime);
@@ -6158,9 +6286,17 @@ function render(node, runtime) {
     }
     if (runtime.refineTargetLabel) {
         const target = currentRefineTargetResolution(node, runtime);
+        const base = currentBaseResolution(node, runtime);
+        const refineOn = boolValue(getWidget(node, "refine_enabled")?.value, false);
+        const scale = Math.max(1.0, Number(runtime.refineScaleWidget?.value ?? 1.5));
         runtime.refineTargetLabel.textContent = target
             ? `Final video: ${target.width} × ${target.height}`
-            : "Final video: —";
+            : "Final video: Auto (set on run)";
+        runtime.refineTargetLabel.title = base
+            ? (refineOn
+                ? `Base ${base.width} × ${base.height} → Refine ×${scale} → ${target.width} × ${target.height}`
+                : `Base ${base.width} × ${base.height}`)
+            : "Auto resolution comes from the reference image. The server resolves it when the run starts.";
     }
     // DENSEREFINE reuses the Refine settings; only the attention inside the
     // refine pass changes, so the button just mirrors the shared state.
@@ -7533,6 +7669,7 @@ function buildUi(node) {
     const refsWidget = getWidget(node, "refs_json");
     const generationModeWidget = getWidget(node, "generation_mode");
     const motionContextWidget = getWidget(node, "motion_context");
+    const ref2vaRenderWidget = getWidget(node, "ref2va_render");
     const refineEnabledWidget = getWidget(node, "refine_enabled") || { name: "refine_enabled", value: false };
     const refineScaleWidget = getWidget(node, "refine_scale") || { name: "refine_scale", value: 1.5 };
     const refineStepsWidget = getWidget(node, "refine_steps") || { name: "refine_steps", value: 4 };
@@ -7549,6 +7686,7 @@ function buildUi(node) {
     hideNativeWidget(node, refsWidget);
     hideNativeWidget(node, generationModeWidget);
     hideNativeWidget(node, motionContextWidget);
+    if (ref2vaRenderWidget) hideNativeWidget(node, ref2vaRenderWidget);
     if (getWidget(node, "refine_enabled")) hideNativeWidget(node, refineEnabledWidget);
     if (getWidget(node, "refine_scale")) hideNativeWidget(node, refineScaleWidget);
     if (getWidget(node, "refine_steps")) hideNativeWidget(node, refineStepsWidget);
@@ -7590,6 +7728,7 @@ function buildUi(node) {
     const persistedMotion = persistentMotionContext(node, jsonWidget.value);
     motionContextWidget.value = persistedMotion;
     state.motion_context = persistedMotion;
+    state.ref2va_render = persistentRef2vaRender(jsonWidget.value, ref2vaRenderWidget?.value);
     activateModeState(state, persistedMode);
     const refsState = parseRefsState(refsWidget.value);
 
@@ -7673,6 +7812,39 @@ function buildUi(node) {
         runtime.statusText = sourceActive
             ? "Clip 0 kept • mode changed • all generated clips invalidated"
             : runtime.statusText;
+        updateHidden(node, runtime);
+        captureNativeWorkflowState(node, runtime);
+        render(node, runtime);
+        restoreCacheState(node, runtime);
+        requestAnimationFrame(() => syncDomHeight(node, runtime, true));
+    });
+
+    const renderButton = document.createElement("button");
+    renderButton.title = "Switch the REF2VA render path between Normal and CodecOPSD";
+    renderButton.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (projectBusy(runtime) || !renderButtonEnabled(runtime.state?.generation_mode)) return;
+        const next = normalizeRef2vaRender(runtime.state?.ref2va_render) === "opsd"
+            ? "normal"
+            : "opsd";
+        // The two paths produce different latents, so no clip stays validated.
+        // Each path keeps its own physical cache and can be restored on switch.
+        runtime.state.ref2va_render = next;
+        for (const clip of runtime.state.clips || []) clip.validated = false;
+        runtime.cachedClipIds = new Set();
+        runtime.validatedClipIds = new Set();
+        runtime.computedIndices = new Set();
+        runtime.computedClipIds = new Set();
+        runtime.checkpointActive = false;
+        runtime.checkpointInterrupted = false;
+        runtime.checkpointSnapshotCount = 0;
+        runtime.cachedCount = 0;
+        runtime.validatedCount = 0;
+        runtime.cacheStateRestored = false;
+        runtime.statusText = next === "opsd"
+            ? "RENDER: OPSD • Ref2VA uses H3 CodecOPSD Reference to Video"
+            : "RENDER: NORMAL • Ref2VA uses the built-in sampling path";
+        if (ref2vaRenderWidget) ref2vaRenderWidget.value = next;
         updateHidden(node, runtime);
         captureNativeWorkflowState(node, runtime);
         render(node, runtime);
@@ -8028,7 +8200,7 @@ function buildUi(node) {
     status.style.maxWidth = "55%";
 
     toolbar.append(
-        modeButton, motionButton, refineButton, denseRefineSlot, add, remove, newProjectButton,
+        modeButton, renderButton, motionButton, refineButton, denseRefineSlot, add, remove, newProjectButton,
         saveProjectButton, loadProjectButton, interruptButton, counter, status,
         projectFileInput,
     );
@@ -8113,6 +8285,7 @@ function buildUi(node) {
         frameFileInput,
         generationModeWidget,
         motionContextWidget,
+        ref2vaRenderWidget,
         refineEnabledWidget,
         refineScaleWidget,
         refineStepsWidget,
@@ -8123,6 +8296,7 @@ function buildUi(node) {
         audioContextLengthWidget,
         modeButton,
         motionButton,
+        renderButton,
         refineButton,
         refinePanel,
         refineSettingsOpen: initialRefineSettingsOpen,

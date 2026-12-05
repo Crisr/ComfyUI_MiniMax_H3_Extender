@@ -364,6 +364,13 @@ function upstreamMotionContext(node) {
     return origin?.__h3Extender?.state?.motion_context !== false;
 }
 
+function upstreamRef2vaRender(node) {
+    const origin = findUpstreamExtenderNode(node);
+    const widget = (origin?.widgets || []).find((w) => w?.name === "ref2va_render");
+    const raw = widget?.value ?? origin?.__h3Extender?.state?.ref2va_render;
+    return String(raw || "normal").trim().toLowerCase() === "opsd" ? "opsd" : "normal";
+}
+
 function loadPreviewSource(node, state, url) {
     if (!state?.video) return;
 
@@ -461,6 +468,7 @@ async function restorePreviewOnLoad(node, state, attempt = 0) {
             ? upstreamMotionContext(node)
             : Boolean(state.restoreMotionOverride);
         params.set("motion_context", restoreMotion ? "true" : "false");
+        params.set("render", upstreamRef2vaRender(node));
 
         const response = await fetch(
             api.apiURL("/h3_extender/restored_preview?" + params.toString())
@@ -695,6 +703,7 @@ async function saveCurrentPreview(node, state) {
                 owner_id: findUpstreamExtenderId(node),
                 generation_mode: upstreamGenerationMode(node),
                 motion_context: upstreamMotionContext(node),
+                render: upstreamRef2vaRender(node),
                 filename: info.filename,
                 subfolder: info.subfolder || "",
                 type: info.type || "temp",

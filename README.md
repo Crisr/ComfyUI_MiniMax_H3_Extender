@@ -14,6 +14,24 @@ Apart from possible bug fixes or compatibility corrections, I do not currently p
 
 ---
 
+### 🚀 New: CodecOPSD render path (optional)
+
+Ref2VA can now render through **CodecOPSD** instead of the standard sampling path.
+
+A new **RENDER** button sits to the right of **MODE** in the Extender toolbar. It is enabled only in REF2VA and greyed out in FL2VA. It switches between two positions:
+
+- **RENDER: NORMAL** — the default path, unchanged.
+- **RENDER: OPSD** — samples with the [H3 CodecOPSD Reference to Video](https://github.com/DrakenZA/ComfyUI-H3-CodecOPSD) implementation.
+
+OPSD prunes reference tokens with the CodecOPSD adapter before sampling, so reference-heavy clips cost less. It keeps the Extender's own references, prompts, Motion Context, refine, preview, and cache handling.
+
+- OPSD clips use a separate cache chain. Switching back to NORMAL returns the normal clips. Clips from one path are never reused by the other.
+- Switching the render path clears clip validation, because the output changes.
+- The adapter settings are fixed: `codecopsd_minimax_h3_ref2va.safetensors`, strength `1.0`, video drop `0.70`, Qwen prune on, image prune on.
+- If the adapter file or the CodecOPSD node pack is missing, the run stops before sampling with a message that names the expected file.
+
+---
+
 ### 🚀 New: v3.2.0 — Context protection upgrades
 
 Context protection gained three opt-in options, taken from a study of the
@@ -581,6 +599,7 @@ Repeating these definitions at the beginning of each clip prompt helps MiniMax H
 - Optional **audio reference**
 - Shared references automatically applied to all clips
 - Native MiniMax H3 Ref2VA conditioning
+- Optional CodecOPSD render path for Ref2VA
 - Native ComfyUI sampling progress
 - Final video preview
 - Final video + audio export
@@ -673,6 +692,17 @@ Then run:
     git clone https://github.com/tritant/ComfyUI_MiniMax_H3_Extender.git
 
 Restart ComfyUI after installation.
+
+### Optional: CodecOPSD render path
+
+Ref2VA can render through CodecOPSD. This path is optional. NORMAL stays the default.
+
+1. Install the [ComfyUI-H3-CodecOPSD](https://github.com/DrakenZA/ComfyUI-H3-CodecOPSD) node pack and its requirements.
+2. Put `codecopsd_minimax_h3_ref2va.safetensors` in `ComfyUI/models/loras/h3/`, or in the `h3` folder of your configured LoRA path.
+3. Restart ComfyUI.
+4. In the Extender, select REF2VA, then click **RENDER: NORMAL** to switch to **RENDER: OPSD**.
+
+If the adapter is missing, the node reports the expected full path before it starts sampling.
 
 ### ℹ️ About the old Disk Join nodes
 
