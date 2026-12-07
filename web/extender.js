@@ -6,18 +6,81 @@ const FINAL_TARGET = "MiniMaxH3MotionContextDiskFinalDecode";
 const PROGRESS_EVENT = "h3_extender_progress";
 const PROMPT_PACK_EVENT = "h3_extender_prompt_pack_import";
 const REF_PACK_EVENT = "h3_extender_ref_pack_import";
-const CARD_WIDTH = 318;
+// The clip row shows a three-card window. A custom footer scrollbar moves the
+// window across every clip. Cards scale with the node width.
+const CLIP_WINDOW = 3;
+const CARD_WIDTH = 477;
+const CLIP_CARD_GAP = 9;
+const CLIP_CARD_MIN_WIDTH = 220;
+// Footer geometry: a heavier scrollbar and a number box twice the old size.
+const CLIP_SCROLLBAR_HEIGHT = 14;
+const CLIP_NUMBER_WIDTH = 92;
+const CLIP_NUMBER_HEIGHT = 40;
+const CLIP_FOOTER_GAP = 6;
+const CLIP_FOOTER_HEIGHT = CLIP_NUMBER_HEIGHT + CLIP_FOOTER_GAP;
 const UI_MIN_HEIGHT = 650;
 const NODES2_MIN_HEIGHT = 700;
 // Keep a real visual gap between the native Nodes 2.0 widgets and the CLIP
 // panel. This is internal padding only: we deliberately do NOT rewrite Vue
 // grid tracks or absolutely position the DOM widget.
 const NODES2_TOP_GAP = 28;
-const NODE_MIN_WIDTH = 520;
+const NODE_MIN_WIDTH = CLIP_WINDOW * CLIP_CARD_MIN_WIDTH + (CLIP_WINDOW - 1) * CLIP_CARD_GAP + 12;
 const BOTTOM_PAD = 16;
-// Leave an empty gutter under each card so an overlay horizontal scrollbar
-// never covers the Validated/footer row.
-const CARD_SCROLLBAR_SPACE = 24;
+// The native card scrollbar is hidden; CLIP_FOOTER_HEIGHT owns that space.
+const CARD_SCROLLBAR_SPACE = 0;
+
+function clipWindowWidth() {
+    // Fallback width before the node has been measured.
+    return CLIP_WINDOW * CARD_WIDTH + (CLIP_WINDOW - 1) * CLIP_CARD_GAP;
+}
+
+function clipFooterMetrics() {
+    return {
+        scrollbarHeight: CLIP_SCROLLBAR_HEIGHT,
+        numberWidth: CLIP_NUMBER_WIDTH,
+        numberHeight: CLIP_NUMBER_HEIGHT,
+        gap: CLIP_FOOTER_GAP,
+        footerHeight: CLIP_FOOTER_HEIGHT,
+    };
+}
+
+// Cards scale with the node: three cards plus two gaps fill the strip. The
+// minimum keeps a card usable when the node is very narrow.
+function clipCardWidth(containerWidth) {
+    const width = Number(containerWidth || 0);
+    const fit = Math.floor((width - (CLIP_WINDOW - 1) * CLIP_CARD_GAP) / CLIP_WINDOW);
+    return Math.max(CLIP_CARD_MIN_WIDTH, fit);
+}
+
+function currentClipCardWidth(runtime) {
+    const cardsWidth = Number(runtime?.cards?.clientWidth || 0);
+    const rootWidth = Number(runtime?.root?.clientWidth || 0);
+    const measured = cardsWidth || rootWidth;
+    if (measured > 0) return clipCardWidth(measured);
+    // Progress events can render while the widget is detached and reports 0 px.
+    // Reuse the last good measurement so the strip keeps its 3-card window
+    // instead of falling back to a fixed width that may show extra cards.
+    const remembered = Number(runtime?.cardWidth || 0);
+    if (remembered > 0) return remembered;
+    return clipCardWidth(clipWindowWidth());
+}
+
+function progressFocusIndex(runtime, activeIndex) {
+    // A selected clip is the user's current focus. Progress must not scroll it
+    // away while a pass renders; without a selection, follow the active clip.
+    if (resolveSelectedClipId(runtime?.state?.clips, runtime?.selectedClipId)) return null;
+    return Math.max(0, Number(activeIndex) || 0);
+}
+
+// Drag must map screen pixels to scroll pixels without mixing coordinate
+// systems (CSS-scaled rects vs. layout pixels), or the thumb drifts away from
+// the cursor under node zoom. The delta stays relative to the grab point.
+function clipDragScrollLeft(startScroll, deltaX, travelScreen, maxScroll) {
+    const travel = Number(travelScreen || 0);
+    const max = Number(maxScroll || 0);
+    if (!(travel > 0) || !(max > 0)) return 0;
+    return Math.max(0, Math.min(max, Number(startScroll || 0) + (Number(deltaX || 0) * max) / travel));
+}
 // Cards keep the same compact structure in both modes. FL2VA keyframes live
 // in the shared media strip above the cards; FL2VA also exposes one compact
 // per-card dynamic image guides with exact frame indices.
@@ -71,7 +134,10 @@ function uiMinHeightForState(state) {
     // Keeping one fixed strip height also prevents mode switches from pulling
     // the DOM widget upward into the native widgets in Nodes 2.0.
     const refineExtra = upscalePanelExtra(state);
-    return Math.max(UI_MIN_HEIGHT, 55 + refineExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE);
+    return Math.max(
+        UI_MIN_HEIGHT,
+        55 + refineExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE + CLIP_FOOTER_HEIGHT,
+    );
 }
 
 function nodes2MinHeightForState(state) {
@@ -1129,9 +1195,11 @@ function normalizeGuideList(clip) {
     return out;
 }
 
+let clipIdSequence = 0;
+
 function newClip(index) {
     return {
-        id: `clip_${index + 1}_${Date.now().toString(36)}`,
+        id: `clip_${index + 1}_${(++clipIdSequence).toString(36)}_${Date.now().toString(36)}`,
         name: "",
         prompt: "",
         seed: randomSeed(),
@@ -1148,6 +1216,123 @@ function newClip(index) {
         motion_context: index > 0,
         protection_source: null,
     };
+}
+
+function addButtonLabel(selectedId) {
+    return String(selectedId || "") ? "+ Insert Clip" : "+ Add Clip";
+}
+
+function removeButtonLabel(selectedId) {
+    return String(selectedId || "") ? "− Remove Clip" : "− Remove Last";
+}
+
+function resolveRemoveClipIndex(clips, selectedId, lastAddedId) {
+    const list = Array.isArray(clips) ? clips : [];
+    if (!list.length) return -1;
+    for (const candidate of [selectedId, lastAddedId]) {
+        if (!candidate) continue;
+        const index = list.findIndex((clip) => String(clip?.id || "") === String(candidate));
+        if (index >= 0) return index;
+    }
+    return list.length - 1;
+}
+
+function removeClipAt(clips, index) {
+    const list = Array.isArray(clips) ? clips : [];
+    const at = Number(index);
+    if (!Number.isInteger(at) || at < 0 || at >= list.length) return null;
+    const [removed] = list.splice(at, 1);
+    if (at === 0) {
+        // Clip 0 owns the chain. Any protection that pointed at it must clear,
+        // and a "previous clip" first frame no longer has a source clip.
+        const removedId = String(removed?.id || "");
+        for (const clip of list) {
+            if (String(clip?.protection_source || "") === removedId) clip.protection_source = null;
+        }
+        if (String(list[0]?.first_source || "") === "previous_clip") {
+            list[0].first_source = "manual";
+            list[0].validated = false;
+        }
+    }
+    return removed;
+}
+
+function parseClipNumber(raw, count) {
+    const text = String(raw ?? "").trim();
+    if (!/^\d{1,3}$/.test(text)) return -1;
+    const value = Number(text);
+    const total = Number(count || 0);
+    return value >= 1 && value <= total ? value : -1;
+}
+
+function resolveSelectedClipId(clips, selectedId) {
+    const wanted = String(selectedId || "");
+    if (!wanted) return null;
+    return (clips || []).some((clip) => String(clip?.id) === wanted) ? wanted : null;
+}
+
+function clipIndexAtRightEdge(scrollLeft, clientWidth, items) {
+    const left = Number(scrollLeft || 0) + 1;
+    const right = Number(scrollLeft || 0) + Number(clientWidth || 0) - 1;
+    let found = -1;
+    for (const item of items || []) {
+        const itemLeft = Number(item?.left || 0);
+        const itemRight = itemLeft + Number(item?.width || 0);
+        // A card counts as visible while any sliver overlaps the viewport.
+        if (itemRight > left && itemLeft < right) {
+            found = Math.max(found, Number(item?.index ?? -1));
+        }
+    }
+    return found;
+}
+
+function clipNumberForScroll(scrollLeft, clientWidth, items, count) {
+    const total = Number(count || 0);
+    // Without a known clip count, the rendered items are the only source.
+    if (!total) return (items || []).length;
+    const index = clipIndexAtRightEdge(scrollLeft, clientWidth, items);
+    if (index < 0) return total;
+    return Math.min(index + 1, total);
+}
+
+function cloneClipSettings(source, index) {
+    const copy = newClip(index);
+    const raw = source || {};
+    copy.seed = Number(raw.seed ?? copy.seed);
+    copy.seed_mode = ["randomize", "fixed", "increment", "decrement"].includes(String(raw.seed_mode))
+        ? String(raw.seed_mode)
+        : copy.seed_mode;
+    copy.duration = Number(raw.duration ?? copy.duration);
+    copy.color_adjustment = normalizeColorAdjustment(
+        JSON.parse(JSON.stringify(raw.color_adjustment || {}))
+    );
+    copy.loras = normalizeClipLoras(JSON.parse(JSON.stringify(raw.loras || [])), null);
+    copy.local_refs = normalizeLocalRefs(JSON.parse(JSON.stringify(raw.local_refs || {})));
+    copy.first_frame = raw.first_frame ? { ...raw.first_frame } : null;
+    copy.last_frame = raw.last_frame ? { ...raw.last_frame } : null;
+    copy.guides = (raw.guides || []).map((guide) => ({ ...guide }));
+    copy.first_source = String(raw.first_source || "manual");
+    copy.motion_context = Boolean(raw.motion_context);
+    copy.protection_source = raw.protection_source ?? null;
+    return copy;
+}
+
+function insertClipFromSelection(clips, selectedClipId) {
+    const list = clips || [];
+    const selected = resolveSelectedClipId(list, selectedClipId);
+    const sourceIndex = selected === null
+        ? -1
+        : list.findIndex((clip) => String(clip?.id) === selected);
+    const insertAt = sourceIndex >= 0 ? sourceIndex + 1 : list.length;
+    const clip = sourceIndex >= 0
+        ? cloneClipSettings(list[sourceIndex], insertAt)
+        : newClip(insertAt);
+    if (sourceIndex < 0) {
+        // Appended clips default to Clip 1 as their context-protection source.
+        clip.protection_source = String(list[0]?.id || "") || null;
+    }
+    list.splice(insertAt, 0, clip);
+    return insertAt;
 }
 
 function normalizeClipList(rawClips) {
@@ -4098,8 +4283,9 @@ function renderContinueVideoCard(node, runtime) {
     const card = document.createElement("div");
     card.className = "h3-extender-card h3-extender-source-card";
     card.dataset.clipIndex = "source";
-    card.style.flex = `0 0 ${CARD_WIDTH}px`;
-    card.style.width = `${CARD_WIDTH}px`;
+    const cardWidth = Number(runtime?.cardWidth || currentClipCardWidth(runtime) || CARD_WIDTH);
+    card.style.flex = `0 0 ${cardWidth}px`;
+    card.style.width = `${cardWidth}px`;
     card.style.boxSizing = "border-box";
     card.style.padding = "9px";
     card.style.borderRadius = "8px";
@@ -5845,6 +6031,21 @@ function invalidateFl2vaPlanAndFollowers(runtime, startIndex, includeStart = tru
     return touched;
 }
 
+function invalidateAfterClipEdit(runtime, index) {
+    const state = runtime?.state;
+    const clips = state?.clips || [];
+    const start = Math.max(0, Number(index) || 0);
+    if (!clips.length || start >= clips.length) return 0;
+    if (String(state.generation_mode || "ref2va") === "fl2va") {
+        return invalidateFl2vaPlanAndFollowers(runtime, start, true);
+    }
+    if (state.motion_context === false) return 0;
+    // Ref2VA with Motion Context is causal: every clip after the edited slot
+    // extends the clip before it, so its cached result no longer matches.
+    invalidateFrom(state, start);
+    return clips.length - start;
+}
+
 function healFirstPlanPreviousSource(runtime) {
     const first = runtime?.state?.clips?.[0];
     if (!first || String(first.first_source || "manual") !== "previous_clip") return false;
@@ -5867,9 +6068,12 @@ function renderFl2vaFrames(node, runtime) {
     for (let clipIndex = 0; clipIndex < (runtime.state?.clips || []).length; clipIndex++) {
         const clip = runtime.state.clips[clipIndex];
         const group = document.createElement("div");
-        group.style.flex = `0 0 ${CARD_WIDTH}px`;
-        group.style.width = `${CARD_WIDTH}px`;
-        group.style.minWidth = `${CARD_WIDTH}px`;
+        group.className = "h3-fl2va-frame-group";
+        group.dataset.clipIndex = String(clipIndex);
+        const cardWidth = Number(runtime?.cardWidth || currentClipCardWidth(runtime) || CARD_WIDTH);
+        group.style.flex = `0 0 ${cardWidth}px`;
+        group.style.width = `${cardWidth}px`;
+        group.style.minWidth = `${cardWidth}px`;
         group.style.boxSizing = "border-box";
         group.style.display = "flex";
         group.style.justifyContent = "center";
@@ -6204,12 +6408,19 @@ function restorePromptUiState(prompt, runtime, clipId) {
 
 function render(node, runtime) {
     const { state, cards, counter, status } = runtime;
+    // A selection survives renders only while its clip still exists.
+    runtime.selectedClipId = resolveSelectedClipId(state.clips, runtime.selectedClipId);
+    if (runtime.addButton) runtime.addButton.textContent = addButtonLabel(runtime.selectedClipId);
+    if (runtime.removeButton) runtime.removeButton.textContent = removeButtonLabel(runtime.selectedClipId);
     // ComfyUI's configure() writes widget values after buildUi, so repair again
     // here: every render path then hands the graph a valid value set.
     repairProtectionWidgetValues(node);
     // render() rebuilds every card. Capture textarea-local UI state first so
     // long prompts do not jump back to the top after progress/status updates.
     capturePromptUiState(runtime);
+    // Emptying the strip collapses scrollWidth, so the browser would reset the
+    // carousel to clip 1. Save the offset and restore it after the rebuild.
+    const savedClipScroll = clampClipScrollLeft(cards.scrollLeft, cards.scrollWidth, cards.clientWidth);
     cards.replaceChildren();
 
     const fl2vaMode = state.generation_mode === "fl2va";
@@ -6346,14 +6557,18 @@ function render(node, runtime) {
             : `${state.clips.length} clip${state.clips.length > 1 ? "s" : ""} • ${refCount(runtime)} ref${refCount(runtime) === 1 ? "" : "s"}${independentRef2va ? " • independent" : ""}`;
     status.textContent = runtime.statusText || "Ready";
 
+    // Measure once per render; every card and the FL2VA strip share this width.
+    runtime.cardWidth = currentClipCardWidth(runtime);
+
     if (sourceVideo) renderContinueVideoCard(node, runtime);
 
     state.clips.forEach((clip, index) => {
         const card = document.createElement("div");
         card.className = "h3-extender-card";
         card.dataset.clipIndex = String(index);
-        card.style.flex = `0 0 ${CARD_WIDTH}px`;
-        card.style.width = `${CARD_WIDTH}px`;
+        const cardWidth = Number(runtime?.cardWidth || currentClipCardWidth(runtime) || CARD_WIDTH);
+        card.style.flex = `0 0 ${cardWidth}px`;
+        card.style.width = `${cardWidth}px`;
         card.style.boxSizing = "border-box";
         card.style.padding = "9px";
         card.style.borderRadius = "8px";
@@ -6374,6 +6589,12 @@ function render(node, runtime) {
             card.style.borderColor = "rgba(255,180,60,.9)";
         } else if (st === "cached") {
             card.style.borderColor = "rgba(90,155,230,.65)";
+        }
+        if (String(clip.id) === String(runtime.selectedClipId || "")) {
+            // Selection is a UI-only concept: it drives the toolbar label and
+            // Insert Clip, and never changes serialized clip data.
+            card.style.outline = "2px solid rgba(120,180,255,.95)";
+            card.style.outlineOffset = "-2px";
         }
 
         const head = document.createElement("div");
@@ -7325,9 +7546,30 @@ function render(node, runtime) {
 
         foot.append(validateLabel, motionButton, protectionSelect, infoWrap);
         card.appendChild(foot);
+        // Clicking the card body selects it; controls keep their own behavior.
+        card.addEventListener("click", (event) => {
+            if (event.target?.closest?.("input,textarea,select,button,a")) return;
+            if (String(runtime.selectedClipId || "") === String(clip.id)) return;
+            runtime.selectedClipId = String(clip.id);
+            runtime.statusText = `Clip ${index + 1} selected — Insert Clip copies its settings`;
+            render(node, runtime);
+        });
         cards.appendChild(card);
         restorePromptUiState(prompt, runtime, clip.id);
     });
+
+    cards.scrollLeft = clampClipScrollLeft(savedClipScroll, cards.scrollWidth, cards.clientWidth);
+    syncClipFooter(runtime);
+
+    // Re-measure after layout: a progress render can run while the widget is
+    // detached, and a stale width would let more than three cards show.
+    if (!runtime.clipLayoutPending) {
+        runtime.clipLayoutPending = true;
+        requestAnimationFrame(() => {
+            runtime.clipLayoutPending = false;
+            layoutClipCards(runtime);
+        });
+    }
 
     // Nodes 2.0 can recompute the DOM-widget grid after the Extender rebuilds
     // its cards (for example when toggling a Validated checkbox). During that
@@ -7494,6 +7736,7 @@ function syncDomHeight(node, runtime, forceMin = false, retry = 0) {
         const timelineRow = nodes2NormalizeWidgetGrid(runtime);
         ensureNodes2TimelineObserver(node, runtime, timelineRow);
         applyNodes2TimelineHeight(runtime, timelineRow);
+        layoutClipCards(runtime);
         runtime.root.style.setProperty("--comfy-widget-min-height", `${nodes2MinH}px`);
         runtime.root.style.paddingTop = `${5 + NODES2_TOP_GAP}px`;
         return;
@@ -7564,9 +7807,10 @@ function syncDomHeight(node, runtime, forceMin = false, retry = 0) {
         const actualH = Number(node.size?.[1] || h);
         const available = Math.max(uiMinH, actualH - y - BOTTOM_PAD);
         runtime.root.style.height = `${available}px`;
-        runtime.cards.style.height = `${Math.max(340, available - 55 - upscalePanelExtra(runtime.state) - REF_SECTION_HEIGHT)}px`;
+        runtime.cards.style.height = `${Math.max(340, available - 55 - upscalePanelExtra(runtime.state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
         runtime.cards.style.flex = "0 0 auto";
         runtime.cards.style.minHeight = "";
+        layoutClipCards(runtime);
         runtime.domHeight = available;
         if (!obviouslyPoisonedHeight(actualH, minNodeH)) {
             runtime.legacyNodeHeight = actualH;
@@ -8116,24 +8360,39 @@ function buildUi(node) {
 
     const add = document.createElement("button");
     add.textContent = "+ Add Clip";
+    add.title = "Add a clip at the end, or insert a settings copy after the selected clip";
     add.addEventListener("click", (e) => {
         e.preventDefault();
-        const appendedClip = newClip(runtime.state.clips.length);
-        appendedClip.protection_source = String(runtime.state.clips[0]?.id || "") || null;
-        runtime.state.clips.push(appendedClip);
+        if (projectBusy(runtime)) return;
+        const inserting = Boolean(resolveSelectedClipId(runtime.state.clips, runtime.selectedClipId));
+        const insertAt = insertClipFromSelection(runtime.state.clips, runtime.selectedClipId);
+        runtime.selectedClipId = String(runtime.state.clips[insertAt]?.id || "") || null;
+        runtime.lastAddedClipId = runtime.selectedClipId;
+        invalidateAfterClipEdit(runtime, insertAt);
+        runtime.statusText = `Clip ${insertAt + 1} ${inserting ? "inserted" : "added"}`;
         updateHidden(node, runtime);
         render(node, runtime);
-        requestAnimationFrame(() => {
-            cards.scrollLeft = cards.scrollWidth;
-        });
+        requestAnimationFrame(() => scrollClipIntoView(runtime, insertAt));
     });
 
     const remove = document.createElement("button");
     remove.textContent = "− Remove Last";
+    remove.title = "Remove the selected clip, or the last added/inserted clip";
     remove.addEventListener("click", (e) => {
         e.preventDefault();
+        if (projectBusy(runtime)) return;
         if (runtime.state.clips.length <= 1) return;
-        runtime.state.clips.pop();
+        const index = resolveRemoveClipIndex(
+            runtime.state.clips,
+            runtime.selectedClipId,
+            runtime.lastAddedClipId
+        );
+        const removed = removeClipAt(runtime.state.clips, index);
+        if (!removed) return;
+        if (String(removed.id) === String(runtime.selectedClipId || "")) runtime.selectedClipId = null;
+        if (String(removed.id) === String(runtime.lastAddedClipId || "")) runtime.lastAddedClipId = null;
+        invalidateAfterClipEdit(runtime, index);
+        runtime.statusText = `Clip ${index + 1} removed • ${runtime.state.clips.length} left`;
         updateHidden(node, runtime);
         render(node, runtime);
     });
@@ -8247,20 +8506,84 @@ function buildUi(node) {
     refsSection.append(refsHeader, refsRow);
 
     const cards = document.createElement("div");
+    cards.className = "h3-extender-cards";
     cards.style.display = "flex";
+    cards.style.width = "100%";
+    cards.style.maxWidth = "100%";
     cards.style.minWidth = "0";
     cards.style.flexDirection = "row";
     cards.style.gap = "9px";
     cards.style.overflowX = "auto";
     cards.style.overflowY = "hidden";
-    cards.style.padding = `0 0 ${CARD_SCROLLBAR_SPACE}px 0`;
-    cards.style.scrollbarGutter = "stable";
+    cards.style.padding = "0";
+    // The footer owns the scroll UI; the native bar must not steal card height.
+    cards.style.scrollbarWidth = "none";
     cards.style.boxSizing = "border-box";
     cards.style.scrollBehavior = "smooth";
-    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - upscalePanelExtra(state) - REF_SECTION_HEIGHT)}px`;
+    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - upscalePanelExtra(state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
     cards.style.minHeight = `${cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE}px`;
+    // Chromium ignores scrollbar-width, so inject the WebKit rule once.
+    if (document.head && !document.getElementById("h3-extender-cards-style")) {
+        const scrollStyle = document.createElement("style");
+        scrollStyle.id = "h3-extender-cards-style";
+        scrollStyle.textContent = ".h3-extender-cards::-webkit-scrollbar{display:none;width:0;height:0}";
+        document.head.appendChild(scrollStyle);
+    }
 
-    root.append(toolbar, refinePanel, refsSection, cards, refFileInput, frameFileInput);
+    const clipFooter = document.createElement("div");
+    clipFooter.style.display = "flex";
+    clipFooter.style.alignItems = "center";
+    clipFooter.style.gap = "8px";
+    clipFooter.style.width = "100%";
+    clipFooter.style.maxWidth = "100%";
+    clipFooter.style.minWidth = "0";
+    clipFooter.style.overflow = "hidden";
+    clipFooter.style.height = `${CLIP_NUMBER_HEIGHT}px`;
+    clipFooter.style.marginTop = `${CLIP_FOOTER_GAP}px`;
+    clipFooter.style.flex = "0 0 auto";
+    clipFooter.style.boxSizing = "border-box";
+
+    const clipTrack = document.createElement("div");
+    clipTrack.style.position = "relative";
+    clipTrack.style.flex = "1 1 auto";
+    clipTrack.style.minWidth = "0";
+    clipTrack.style.height = `${CLIP_SCROLLBAR_HEIGHT}px`;
+    clipTrack.style.borderRadius = `${CLIP_SCROLLBAR_HEIGHT / 2}px`;
+    clipTrack.style.background = "rgba(255,255,255,.12)";
+    clipTrack.style.cursor = "pointer";
+
+    const clipThumb = document.createElement("div");
+    clipThumb.style.position = "absolute";
+    clipThumb.style.left = "0";
+    clipThumb.style.top = "0";
+    clipThumb.style.width = "24px";
+    clipThumb.style.height = `${CLIP_SCROLLBAR_HEIGHT}px`;
+    clipThumb.style.borderRadius = `${CLIP_SCROLLBAR_HEIGHT / 2}px`;
+    clipThumb.style.background = "rgba(255,255,255,.55)";
+    clipThumb.style.cursor = "grab";
+    clipTrack.append(clipThumb);
+
+    const clipNumber = document.createElement("input");
+    clipNumber.type = "text";
+    clipNumber.maxLength = 3;
+    clipNumber.inputMode = "numeric";
+    clipNumber.title = "Right-most visible clip. Enter a clip number to jump to it.";
+    clipNumber.style.width = `${CLIP_NUMBER_WIDTH}px`;
+    clipNumber.style.flex = `0 0 ${CLIP_NUMBER_WIDTH}px`;
+    clipNumber.style.position = "relative";
+    clipNumber.style.zIndex = "1";
+    clipNumber.style.height = `${CLIP_NUMBER_HEIGHT}px`;
+    clipNumber.style.padding = "0 8px";
+    clipNumber.style.boxSizing = "border-box";
+    clipNumber.style.textAlign = "center";
+    clipNumber.style.fontSize = "22px";
+    clipNumber.style.background = "rgba(0,0,0,.28)";
+    clipNumber.style.border = "1px solid rgba(255,255,255,.18)";
+    clipNumber.style.color = "inherit";
+    clipNumber.style.borderRadius = "8px";
+    clipFooter.append(clipTrack, clipNumber);
+
+    root.append(toolbar, refinePanel, refsSection, cards, clipFooter, refFileInput, frameFileInput);
 
     const restoredValidatedPrefix = validatedPrefixFromState(state);
     const runtime = {
@@ -8274,6 +8597,16 @@ function buildUi(node) {
         refsHeader,
         refsRow,
         cards,
+        clipFooter,
+        clipTrack,
+        clipThumb,
+        clipNumber,
+        addButton: add,
+        removeButton: remove,
+        selectedClipId: null,
+        lastAddedClipId: null,
+        cardWidth: CARD_WIDTH,
+        clipWindow: CLIP_WINDOW,
         counter,
         status,
         newProjectButton,
@@ -8514,6 +8847,7 @@ function buildUi(node) {
     // it passively, which avoids the feedback/repaint flicker of two synchronized
     // scroll containers while keeping every keyframe aligned with its card.
     cards.addEventListener("scroll", () => syncFl2vaHorizontalScroll(runtime), { passive: true });
+    bindClipFooter(node, runtime);
 
     installInvalidationHooks(node, runtime);
     wrapResolutionWidgetCallbacks(node, runtime);
@@ -8577,6 +8911,191 @@ function findExtenderNodeByExecutionId(nodeId) {
         }
     }
     return null;
+}
+
+function clipCardItems(cards) {
+    const items = [];
+    for (const child of cards?.children || []) {
+        const index = Number(child?.dataset?.clipIndex);
+        if (!Number.isInteger(index) || index < 0) continue;
+        items.push({
+            index,
+            left: Number(child.offsetLeft || 0),
+            width: Number(child.offsetWidth || 0),
+        });
+    }
+    return items;
+}
+
+function clampClipScrollLeft(left, scrollWidth, clientWidth) {
+    const maxScroll = Math.max(0, Number(scrollWidth || 0) - Number(clientWidth || 0));
+    return Math.min(Math.max(0, Number(left) || 0), maxScroll);
+}
+
+function scrollClipIntoView(runtime, index) {
+    const cards = runtime?.cards;
+    if (!cards) return;
+    const card = Array.from(cards.children || []).find(
+        (child) => Number(child?.dataset?.clipIndex) === Number(index)
+    );
+    if (!card) return;
+    const maxScroll = Math.max(0, Number(cards.scrollWidth || 0) - Number(cards.clientWidth || 0));
+    const target = Math.min(
+        maxScroll,
+        Math.max(0, Number(card.offsetLeft || 0) + Number(card.offsetWidth || 0) - Number(cards.clientWidth || 0))
+    );
+    if (typeof cards.scrollTo === "function") {
+        cards.scrollTo({ left: target, behavior: "smooth" });
+    } else {
+        cards.scrollLeft = target;
+    }
+}
+
+function layoutClipCards(runtime) {
+    const width = currentClipCardWidth(runtime);
+    if (!width) return;
+    runtime.cardWidth = width;
+    for (const card of runtime?.cards?.children || []) {
+        if (card?.dataset?.clipIndex === undefined) continue;
+        card.style.flex = `0 0 ${width}px`;
+        card.style.width = `${width}px`;
+    }
+    // FL2VA keyframe groups align with the cards above them.
+    const groups = runtime?.refsRow?.querySelectorAll?.(".h3-fl2va-frame-group") || [];
+    for (const group of groups) {
+        group.style.flex = `0 0 ${width}px`;
+        group.style.width = `${width}px`;
+        group.style.minWidth = `${width}px`;
+    }
+}
+
+function syncClipFooter(runtime) {
+    const cards = runtime?.cards;
+    const track = runtime?.clipTrack;
+    const thumb = runtime?.clipThumb;
+    if (runtime?.addButton) runtime.addButton.textContent = addButtonLabel(runtime.selectedClipId);
+    if (!cards || !track || !thumb) return;
+    const trackWidth = Number(track.clientWidth || 0);
+    const scrollWidth = Number(cards.scrollWidth || 0);
+    const clientWidth = Number(cards.clientWidth || 0);
+    const ratio = scrollWidth > clientWidth && scrollWidth > 0 ? clientWidth / scrollWidth : 1;
+    const thumbWidth = Math.max(24, Math.round(trackWidth * ratio));
+    const maxScroll = Math.max(1, scrollWidth - clientWidth);
+    const travel = Math.max(0, trackWidth - thumbWidth);
+    const left = Math.max(0, Math.min(travel, (Number(cards.scrollLeft || 0) / maxScroll) * travel));
+    thumb.style.width = `${Math.min(trackWidth || thumbWidth, thumbWidth)}px`;
+    thumb.style.left = `${left}px`;
+    const number = runtime?.clipNumber;
+    if (number && document.activeElement !== number) {
+        number.value = String(clipNumberForScroll(
+            Number(cards.scrollLeft || 0),
+            clientWidth,
+            clipCardItems(cards),
+            Number(runtime?.state?.clips?.length || 0)
+        ));
+    }
+}
+
+function commitClipNumber(node, runtime) {
+    const total = Number(runtime?.state?.clips?.length || 0);
+    const input = runtime?.clipNumber;
+    const value = parseClipNumber(input?.value, total);
+    if (value < 0) {
+        alert(`Enter a number between 1 (Clip 1) and ${total} (Clip ${total}).`);
+        syncClipFooter(runtime);
+        return;
+    }
+    scrollClipIntoView(runtime, value - 1);
+}
+
+function bindClipFooter(node, runtime) {
+    const cards = runtime?.cards;
+    const track = runtime?.clipTrack;
+    const thumb = runtime?.clipThumb;
+    const input = runtime?.clipNumber;
+    if (!cards || !track || !thumb || !input) return;
+
+    cards.addEventListener("scroll", () => syncClipFooter(runtime), { passive: true });
+
+    const jumpFromPointer = (event) => {
+        const rect = track.getBoundingClientRect();
+        const thumbRect = thumb.getBoundingClientRect();
+        const thumbWidth = Number(thumbRect.width || 0);
+        // Everything here is in screen pixels: rects and clientX scale together
+        // under node zoom, so the ratio stays correct.
+        const usable = Math.max(1, Number(rect.width || 0) - thumbWidth);
+        const ratio = Math.max(0, Math.min(
+            1,
+            (Number(event.clientX || 0) - Number(rect.left || 0) - thumbWidth / 2) / usable
+        ));
+        cards.scrollLeft = ratio * Math.max(0, Number(cards.scrollWidth || 0) - Number(cards.clientWidth || 0));
+    };
+    track.addEventListener("pointerdown", (event) => {
+        if (event.target === thumb) return;
+        event.preventDefault();
+        jumpFromPointer(event);
+    });
+
+    let drag = null;
+    thumb.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = track.getBoundingClientRect();
+        const thumbRect = thumb.getBoundingClientRect();
+        // Keep the cursor on the grabbed point: track the pointer delta from
+        // this instant instead of re-centering the thumb under the cursor.
+        drag = {
+            pointerId: event.pointerId,
+            startX: Number(event.clientX || 0),
+            startScroll: Number(cards.scrollLeft || 0),
+            travel: Math.max(0, Number(rect.width || 0) - Number(thumbRect.width || 0)),
+            maxScroll: Math.max(0, Number(cards.scrollWidth || 0) - Number(cards.clientWidth || 0)),
+        };
+        try { thumb.setPointerCapture?.(event.pointerId); } catch (_) {}
+        // Smooth scrolling lags behind the pointer and reads as drift.
+        cards.style.scrollBehavior = "auto";
+        thumb.style.cursor = "grabbing";
+    });
+    thumb.addEventListener("pointermove", (event) => {
+        if (!drag) return;
+        event.preventDefault();
+        cards.scrollLeft = clipDragScrollLeft(
+            drag.startScroll,
+            Number(event.clientX || 0) - drag.startX,
+            drag.travel,
+            drag.maxScroll
+        );
+    });
+    const stopDrag = () => {
+        drag = null;
+        cards.style.scrollBehavior = "smooth";
+        thumb.style.cursor = "grab";
+    };
+    thumb.addEventListener("pointerup", stopDrag);
+    thumb.addEventListener("pointercancel", stopDrag);
+    thumb.addEventListener("lostpointercapture", stopDrag);
+
+    // Enter commits on blur so a single path owns validation and the popup.
+    let cancelCommit = false;
+    input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            input.blur?.();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancelCommit = true;
+            syncClipFooter(runtime);
+            input.blur?.();
+        }
+    });
+    input.addEventListener("blur", () => {
+        if (cancelCommit) {
+            cancelCommit = false;
+            return;
+        }
+        commitClipNumber(node, runtime);
+    });
+    input.addEventListener("focus", () => input.select?.());
 }
 
 function scrollActiveCard(runtime, index) {
@@ -8766,9 +9285,12 @@ app.registerExtension({
             render(node, runtime);
 
             if (runtime.activeClipIndex >= 0) {
-                requestAnimationFrame(() => {
-                    scrollActiveCard(runtime, runtime.activeClipIndex);
-                });
+                const focusIndex = progressFocusIndex(runtime, runtime.activeClipIndex);
+                if (focusIndex !== null) {
+                    requestAnimationFrame(() => {
+                        scrollActiveCard(runtime, focusIndex);
+                    });
+                }
             }
 
             node.graph?.setDirtyCanvas(true, true);
