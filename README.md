@@ -14,6 +14,30 @@ Apart from possible bug fixes or compatibility corrections, I do not currently p
 
 ---
 
+### 🚀 New: Kijai Context Windows (optional, per clip)
+
+Each clip card has a **Context Windows** checkbox next to **Validated**. It works in Ref2VA and FL2VA, and it is off by default.
+
+When enabled, the clip's model is patched with the core **MiniMax H3 Context Windows** node before sampling. The first pass and the refine pass both use the patch. Clips without the checkbox keep the normal model.
+
+Defaults when no options node is connected: context length 124, overlap 39, fuse pyramid, FreeNoise on, split conds off, sequential steps 0, carry 5.
+
+Connect **H3 Extender Options** to the **h3_options** socket (under `color_match_image`) to override the defaults:
+
+- Context Length and Context Overlap
+- Fuse Method, FreeNoise, Split Conds to Windows
+- Sequential Steps and Carry Frames
+
+Window count is derived, not set directly:
+
+`1` when the clip's latent frames are less than or equal to the context length, otherwise `ceil((total - length) / (length - overlap)) + 1`.
+
+`context_length` and `context_overlap` use pixel frames; the node converts them with `video_latent_t()`. Example: a 481-frame clip is 142 latent frames. Context length 243 (72 latent) and overlap 5 (2 latent) give two windows.
+
+For continuity, set **Sequential Steps** above 0. The first N steps then run window by window and carry the previous window's overlap rows. Kijai windows keep time alignment, but they do not carry event memory. If a spoken line repeats in both windows, describe the time progression in the prompt, or use separate Extender clips with Motion Context ON.
+
+Cached clips record the Context Windows flag and settings. If you change them on a **Validated** clip, the node logs a warning and keeps the cached clip until you uncheck Validated. Unvalidated clips truncate their cached chain.
+
 ### 🚀 New: CodecOPSD render path (optional)
 
 Ref2VA can now render through **CodecOPSD** instead of the standard sampling path.
@@ -600,6 +624,7 @@ Repeating these definitions at the beginning of each clip prompt helps MiniMax H
 - Shared references automatically applied to all clips
 - Native MiniMax H3 Ref2VA conditioning
 - Optional CodecOPSD render path for Ref2VA
+- Optional Kijai Context Windows per clip, configurable with the H3 Extender Options node
 - Native ComfyUI sampling progress
 - Final video preview
 - Final video + audio export

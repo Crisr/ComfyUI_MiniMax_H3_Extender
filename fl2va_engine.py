@@ -1491,6 +1491,8 @@ def store_fl2va_segment(owner_id, fps, clip_ids, clip_index, clip_id, samples, v
     else:
         desc.pop("previous_clip_id", None)
         desc.pop("previous_frame_signature", None)
+    desc["context_windows"] = bool(dependency_meta.get("context_windows", False))
+    desc["context_signature"] = str(dependency_meta.get("context_signature") or "")
 
     existing_pos = next(
         (i for i, x in enumerate(segments) if str(x.get("clip_id")) == clip_id),

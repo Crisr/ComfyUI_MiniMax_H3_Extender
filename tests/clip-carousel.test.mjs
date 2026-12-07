@@ -302,3 +302,22 @@ test("a zero-width measurement reuses the last card width", () => {
     assert.equal(ctx.currentClipCardWidth({ cardWidth: 333, cards: { clientWidth: 900 }, root: { clientWidth: 0 } }), ctx.clipCardWidth(900));
     assert.equal(ctx.currentClipCardWidth({}), ctx.clipCardWidth(ctx.clipWindowWidth()));
 });
+
+test("clone keeps the Context Windows opt-in", () => {
+    const ctx = contextFor();
+    const source = { ...ctx.newClip(1), context_windows: true };
+
+    assert.equal(ctx.cloneClipSettings(source, 2).context_windows, true);
+    assert.equal(ctx.cloneClipSettings(ctx.newClip(1), 2).context_windows, false);
+});
+
+test("clip normalization keeps the Context Windows opt-in", () => {
+    const ctx = contextFor();
+    const clips = ctx.normalizeClipList([
+        { prompt: "a", context_windows: true },
+        { prompt: "b" },
+    ]);
+
+    assert.equal(clips[0].context_windows, true);
+    assert.equal(clips[1].context_windows, false);
+});
