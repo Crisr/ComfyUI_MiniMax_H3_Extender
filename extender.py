@@ -69,12 +69,6 @@ from .latent_refine_engine import upscale_for_refine, preserve_first_pass_audio
 from .latent_upscaler import normalize_upscaler_method, target_dimensions
 from .prompt_bridge import MAX_PROMPTS, PROMPT_PACK_TYPE, _prompt_pack_signature
 from .reference_bridge import MAX_REFERENCE_SLOTS, REF_PACK_TYPE
-from .options_node import (
-    H3_OPTIONS_TYPE,
-    context_options_from_socket,
-    normalize_options,
-    options_signature,
-)
 from .motion_context_disk import (
     CACHE_VERSION,
     CACHE_TYPE,
@@ -3206,35 +3200,6 @@ def _apply_per_clip_loras(owner, model, clip, lora_cfgs, clip_index):
     return patched_model, clip
 
 
-def _apply_clip_context_windows(model, clip, options):
-    """Patch one clip with Kijai's MiniMax H3 context windows.
-
-    The core node clones the patcher, so the returned model belongs to this
-    clip only and the shared input model is never mutated. Clips without the
-    opt-in flag keep the exact model they had before.
-    """
-    if not isinstance(clip, dict) or not bool(clip.get("context_windows", False)):
-        return model
-    settings = normalize_options(options)
-    from comfy_extras.nodes_context_windows import MiniMaxH3ContextWindowsNode
-
-    result = MiniMaxH3ContextWindowsNode.execute(
-        model,
-        context_length=int(settings["context_length"]),
-        context_overlap=int(settings["context_overlap"]),
-        fuse_method=str(settings["fuse_method"]),
-        freenoise=bool(settings["freenoise"]),
-        split_conds_to_windows=bool(settings["split_conds_to_windows"]),
-        sequential_steps=int(settings["sequential_steps"]),
-        carry_frames=int(settings["carry_frames"]),
-    )
-    if hasattr(result, "result"):
-        result = result.result
-    if isinstance(result, (list, tuple)):
-        result = result[0]
-    return result
-
-
 def _default_clip(index: int = 0):
     return {
         "id": f"clip_{index + 1}",
@@ -3254,8 +3219,6 @@ def _default_clip(index: int = 0):
         # Per-clip Motion Context (Ref2VA causal chain only). Clip 1 has no
         # previous clip, so it can never receive Motion Context.
         "motion_context": bool(index > 0),
-        # Per-clip opt-in for Kijai's MiniMax H3 context-window sampler.
-        "context_windows": False,
     }
 
 
@@ -3333,9 +3296,6 @@ def _parse_clips_json(value: str, generation_mode="ref2va", motion_context=True)
                 "seed_mode": seed_mode,
                 "duration": duration,
                 "validated": bool(raw.get("validated", False)),
-                # Opt-in per clip: the H3 Extender Options node supplies the
-                # window settings, or the Kijai defaults apply.
-                "context_windows": bool(raw.get("context_windows", False)),
                 "color_adjustment": _normalize_color_adjustment(raw.get("color_adjustment")),
                 "loras": _normalize_clip_loras(raw.get("loras"), legacy=raw.get("lora")),
                 "local_refs": _normalize_local_refs(raw.get("local_refs")),
@@ -3386,23 +3346,6 @@ def _segment_motion_mismatch(desc, clip_index, clip_motion):
     if not isinstance(desc, dict) or int(clip_index) <= 0:
         return False
     return bool(desc.get("motion_context", True)) != bool(clip_motion)
-
-
-def _segment_context_mismatch(desc, clip_index, clip, options):
-    """True when a cached segment used different Context Windows settings.
-
-    Clip 1 has no previous clip, so its first segment carries no window
-    signature. A missing signature on later clips reads as "disabled", which
-    matches projects created before this feature existed.
-    """
-    if not isinstance(desc, dict) or int(clip_index) <= 0:
-        return False
-    enabled = bool(clip.get("context_windows", False)) if isinstance(clip, dict) else False
-    if bool(desc.get("context_windows", False)) != enabled:
-        return True
-    if not enabled:
-        return False
-    return str(desc.get("context_signature") or "") != options_signature(options)
 
 
 def _prompt_pack_signature_from_state(value):
@@ -5708,16 +5651,6 @@ class MiniMaxH3Extender:
                     "tooltip": "Optional reference image for Image Color Match. When connected, the final encode of every clip is colour matched to this image.",
                 },
             ),
-            # Appended after color_match_image so every previously saved socket
-            # index stays unchanged. A connected H3 Extender Options node
-            # overrides the Kijai context-window defaults used by clips with
-            # Context Windows enabled.
-            "h3_options": (
-                H3_OPTIONS_TYPE,
-                {
-                    "tooltip": "Optional H3 Extender Options node. When connected, its Kijai Context Windows settings replace the defaults used by clips with Context Windows enabled.",
-                },
-            ),
         }
 
         return {
@@ -5800,7 +5733,6 @@ class MiniMaxH3Extender:
         refine_upscaler="learned",
         color_match=None,
         dense_refine_enabled=False,
-        h3_options=None,
     ):
         if fl2va_model is None:
             raise ValueError(
@@ -5978,15 +5910,7 @@ class MiniMaxH3Extender:
             cached = clip_id in cached_ids
 
             first_frame = None
-            dependency_meta = {
-                "first_source": first_source,
-                "context_windows": bool(cfg.get("context_windows", False)),
-                "context_signature": (
-                    options_signature(h3_options)
-                    if cfg.get("context_windows")
-                    else ""
-                ),
-            }
+            dependency_meta = {"first_source": first_source}
             if first_source == "previous_clip":
                 previous_clip_id = clip_ids[i - 1]
                 first_frame, previous_signature = resolve_fl2va_previous_frame(
@@ -6010,16 +5934,6 @@ class MiniMaxH3Extender:
                         str(current_desc.get("previous_clip_id") or "") != str(dependency_meta["previous_clip_id"])
                         or str(current_desc.get("previous_frame_signature") or "") != str(dependency_meta["previous_frame_signature"])
                     )
-                context_changed = (
-                    bool(current_desc.get("context_windows", False))
-                    != bool(dependency_meta["context_windows"])
-                )
-                if not context_changed and dependency_meta["context_windows"]:
-                    context_changed = str(current_desc.get("context_signature") or "") != str(
-                        dependency_meta["context_signature"]
-                    )
-                if context_changed:
-                    stale_dependency = True
             if stale_dependency:
                 stale_indices = [i] + _dependent_indices(i)
                 locked = [idx for idx in stale_indices if bool(clips[idx].get("validated", False))]
@@ -6139,7 +6053,6 @@ class MiniMaxH3Extender:
             clip_model, clip_text_encoder = _apply_per_clip_loras(
                 self, fl2va_model, clip, cfg.get("loras"), i
             )
-            clip_model = _apply_clip_context_windows(clip_model, cfg, h3_options)
             positive, latent = make_fl2va_conditioning(
                 clip_text_encoder,
                 vae,
@@ -6510,7 +6423,6 @@ class MiniMaxH3Extender:
         refine_upscaler = normalize_upscaler_method(refine_upscaler)
         dense_refine_enabled = bool(dense_refine_enabled) and refine_enabled
         external_sigmas = kwargs.get("sigmas")
-        h3_options = context_options_from_socket(kwargs.get("h3_options"))
         sample_sigmas = _resolve_sample_sigmas(external_sigmas, denoise)
         protection_settings = normalize_protection_settings(
             enabled=context_protection,
@@ -6622,7 +6534,6 @@ class MiniMaxH3Extender:
                 refine_upscaler=refine_upscaler,
                 color_match=color_match_spec,
                 dense_refine_enabled=dense_refine_enabled,
-                h3_options=h3_options,
             )
 
         if not motion_context:
@@ -6650,7 +6561,6 @@ class MiniMaxH3Extender:
                 dense_refine_enabled=dense_refine_enabled,
                 render=ref2va_render,
                 opsd=opsd_session,
-                h3_options=h3_options,
             )
 
         # OPSD renders live in their own physical chain. The normal path keeps
@@ -6999,10 +6909,6 @@ class MiniMaxH3Extender:
                 current_desc is not None
                 and protection_cache_mismatch(current_desc, expected_signature)
             )
-            context_mismatch = bool(
-                current_desc is not None
-                and _segment_context_mismatch(current_desc, i, cfg, h3_options)
-            )
 
             if bool(cfg.get("validated", False)):
                 if not existing or current_desc is None:
@@ -7027,12 +6933,6 @@ class MiniMaxH3Extender:
                         "changed but are not applied until Validated is unchecked",
                         i + 1,
                     )
-                if context_mismatch:
-                    _LOG.warning(
-                        "H3 clip %d is Validated; its Context Windows settings "
-                        "changed but are not applied until Validated is unchecked",
-                        i + 1,
-                    )
                 result = disk_join.join(
                     samples=None,
                     trim_frames=None,
@@ -7050,14 +6950,8 @@ class MiniMaxH3Extender:
             if (
                 current_desc is not None
                 and not bool(current_desc.get("validated", False))
-                and (motion_mismatch or protection_mismatch or context_mismatch)
+                and (motion_mismatch or protection_mismatch)
             ):
-                if context_mismatch:
-                    _LOG.info(
-                        "H3 clip %d Context Windows settings changed; truncating "
-                        "its cached chain",
-                        i + 1,
-                    )
                 if motion_mismatch:
                     _LOG.info(
                         "H3 clip %d Motion Context changed (stored=%s requested=%s); "
@@ -7089,7 +6983,6 @@ class MiniMaxH3Extender:
                 and not bool(current_desc.get("validated", False))
                 and not motion_mismatch
                 and not protection_mismatch
-                and not context_mismatch
             ):
                 _LOG.info(
                     "H3 COMPUTED hard-reuse: Ref2VA clip %d exists on disk; sampler forbidden",
@@ -7360,7 +7253,6 @@ class MiniMaxH3Extender:
                 # One adapter load per run; the patch survives every clone
                 # (protection wrapper, refine) because it is a wrapper.
                 clip_model = opsd_session.patch(clip_model)
-            clip_model = _apply_clip_context_windows(clip_model, cfg, h3_options)
 
             positive, latent = _make_ref2va_conditioning(
                 clip_text_encoder,
@@ -7568,12 +7460,6 @@ class MiniMaxH3Extender:
                         protection_source if protection_active else None
                     ),
                     "protection_signature": expected_signature,
-                    "context_windows": bool(cfg.get("context_windows", False)),
-                    "context_signature": (
-                        options_signature(h3_options)
-                        if cfg.get("context_windows")
-                        else None
-                    ),
                 },
             )
             previous_handle = result[0]

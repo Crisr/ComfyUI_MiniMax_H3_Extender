@@ -225,8 +225,6 @@ def store_segment(
     computed=False,
     generation_seed=None,
     first_visible_offset=0,
-    context_windows=False,
-    context_signature=None,
 ):
     """Append latent bytes and replace/insert one logical clip by stable id."""
     from . import motion_context_disk as d
@@ -253,8 +251,6 @@ def store_segment(
     desc["clip_id"] = clip_id
     desc["index"] = clip_index
     desc["trim_frames"] = 0
-    desc["context_windows"] = bool(context_windows)
-    desc["context_signature"] = context_signature
     if clip_index == 0 and int(first_visible_offset or 0) > 0:
         visible_offset = int(first_visible_offset)
         source_frames = int(desc.get("frames", 0) or 0)
@@ -639,7 +635,6 @@ def run(
     dense_refine_enabled=False,
     render="normal",
     opsd=None,
-    h3_options=None,
 ):
     """Execute Ref2VA with no Motion Context and random-access clip caches."""
     from . import extender as e
@@ -1055,7 +1050,6 @@ def run(
         )
         if opsd is not None:
             clip_model = opsd.patch(clip_model)
-        clip_model = e._apply_clip_context_windows(clip_model, cfg, h3_options)
         positive, latent = e._make_ref2va_conditioning(
             clip_text_encoder,
             vae,
@@ -1153,12 +1147,6 @@ def run(
             computed=(str(run_mode) == "full_batch"),
             generation_seed=cfg["seed"],
             first_visible_offset=int(first_visible_offset),
-            context_windows=bool(cfg.get("context_windows", False)),
-            context_signature=(
-                options_signature(h3_options)
-                if cfg.get("context_windows")
-                else None
-            ),
         )
         statuses.append(cache_status)
         generated.append(i)

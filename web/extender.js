@@ -1206,7 +1206,6 @@ function newClip(index) {
         seed_mode: "randomize",
         duration: 10.0,
         validated: false,
-        context_windows: false,
         color_adjustment: normalizeColorAdjustment(),
         loras: [],
         local_refs: emptyLocalRefs(),
@@ -1314,7 +1313,6 @@ function cloneClipSettings(source, index) {
     copy.guides = (raw.guides || []).map((guide) => ({ ...guide }));
     copy.first_source = String(raw.first_source || "manual");
     copy.motion_context = Boolean(raw.motion_context);
-    copy.context_windows = Boolean(raw.context_windows);
     copy.protection_source = raw.protection_source ?? null;
     return copy;
 }
@@ -1350,7 +1348,6 @@ function normalizeClipList(rawClips) {
             : "randomize",
         duration: Math.max(0.25, Math.min(150, Number(c?.duration || 10))),
         validated: Boolean(c?.validated),
-        context_windows: Boolean(c?.context_windows),
         color_adjustment: normalizeColorAdjustment(c?.color_adjustment),
         loras: normalizeClipLoras(c?.loras, c?.lora),
         local_refs: normalizeLocalRefs(c?.local_refs),
@@ -7547,24 +7544,7 @@ function render(node, runtime) {
         info.style.opacity = ".65";
         infoWrap.appendChild(info);
 
-        const contextWindowsLabel = document.createElement("label");
-    contextWindowsLabel.style.display = "flex";
-    contextWindowsLabel.style.alignItems = "center";
-    contextWindowsLabel.style.gap = "6px";
-    contextWindowsLabel.style.cursor = "pointer";
-    const contextWindows = document.createElement("input");
-    contextWindows.type = "checkbox";
-    contextWindows.checked = Boolean(clip.context_windows);
-    contextWindows.addEventListener("change", () => {
-        clip.context_windows = Boolean(contextWindows.checked);
-        clip.validated = false;
-        invalidateAfterClipEdit(runtime, index);
-        runtime.statusText = `Clip ${index + 1} Context Windows ${clip.context_windows ? "on" : "off"}`;
-        updateHidden(node, runtime);
-        render(node, runtime);
-    });
-    contextWindowsLabel.append(contextWindows, document.createTextNode("Context Windows"));
-    foot.append(validateLabel, contextWindowsLabel, motionButton, protectionSelect, infoWrap);
+        foot.append(validateLabel, motionButton, protectionSelect, infoWrap);
         card.appendChild(foot);
         // Clicking the card body selects it; controls keep their own behavior.
         card.addEventListener("click", (event) => {
