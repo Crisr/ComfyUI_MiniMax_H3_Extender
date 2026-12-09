@@ -101,6 +101,8 @@ When enabled, each clip is generated normally, then its latent is upscaled and p
 
 There is no separate draft/refine workflow: the refined result becomes the clip’s final result directly.
 
+For a faster path that skips the second H3 pass, see **STEPPEREFINE** above. It doubles the clip with one Steppe pass and keeps the first-pass audio unchanged.
+
 Refine settings include:
 - **Scale Factor**
 - **Refine Steps**
