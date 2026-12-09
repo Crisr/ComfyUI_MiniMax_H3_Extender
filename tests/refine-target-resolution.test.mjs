@@ -27,7 +27,7 @@ function contextFor(node) {
     return context;
 }
 
-function nodeWith({ mode = "auto_from_ref", width = 896, height = 576, megapixels = 0.42, refine = true } = {}) {
+function nodeWith({ mode = "auto_from_ref", width = 896, height = 576, megapixels = 0.42, refine = true, steppe = false } = {}) {
     return {
         inputs: [],
         widgets: [
@@ -36,6 +36,7 @@ function nodeWith({ mode = "auto_from_ref", width = 896, height = 576, megapixel
             { name: "height", value: height },
             { name: "megapixels", value: megapixels },
             { name: "refine_enabled", value: refine },
+            { name: "steppe_refine_enabled", value: steppe },
         ],
     };
 }
@@ -93,5 +94,14 @@ test("Refine OFF reports the base resolution unchanged", () => {
         refineScaleWidget: { value: 1.2 },
     });
     assert.equal(target.width, 896); assert.equal(target.height, 576);
+});
+
+test("STEPPEREFINE reports a 2x target and ignores the refine scale", () => {
+    const target = targetFor(nodeWith({ mode: "manual", steppe: true }), {
+        state: { generation_mode: "ref2va", clips: [] },
+        refsState: { refs: [] },
+        refineScaleWidget: { value: 1.2 },
+    });
+    assert.equal(target.width, 1792); assert.equal(target.height, 1152);
 });
 

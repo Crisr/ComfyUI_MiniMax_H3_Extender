@@ -632,7 +632,11 @@ def run(
     refine_denoise=0.30,
     refine_upscaler="learned",
     color_match=None,
-    dense_refine_enabled=False,
+    steppe_refine_enabled=False,
+    steppe_model="4step",
+    steppe_steps=0,
+    steppe_guidance=1.0,
+    steppe_hff=-1.0,
     render="normal",
     opsd=None,
 ):
@@ -694,13 +698,22 @@ def run(
 
     cache_resolution = e._resolution_from_manifest(manifest)
     previous_cache_resolution = None
+    steppe_refine_enabled = bool(steppe_refine_enabled) and bool(refine_enabled)
+    steppe_payload = (
+        e.steppe_settings_payload(steppe_model, steppe_steps, steppe_guidance, steppe_hff)
+        if steppe_refine_enabled else None
+    )
     expected_cache_width, expected_cache_height = (
-        e.target_dimensions(resolved_width, resolved_height, refine_scale)
+        e.target_dimensions(
+            resolved_width,
+            resolved_height,
+            e.STEPPE_SCALE if steppe_payload is not None else refine_scale,
+        )
         if refine_enabled else (resolved_width, resolved_height)
     )
     refine_payload = e._refine_settings_payload(
         refine_enabled, refine_scale, refine_steps, refine_denoise, sigmas,
-        upscaler=refine_upscaler,
+        upscaler=refine_upscaler, steppe=steppe_payload,
     )
     if manifest.get("segments"):
         geometry_changed = bool(
@@ -1129,7 +1142,7 @@ def run(
                 seed=cfg["seed"], sampler_name=str(sampler_name), scheduler=str(scheduler),
                 refine_scale=refine_scale, refine_steps=refine_steps, refine_denoise=refine_denoise,
                 refine_upscaler=refine_upscaler,
-                dense_attention=dense_refine_enabled,
+                steppe_settings=steppe_payload,
                 external_sigmas=sigmas, motion=None, previous_refined_proxy=None,
                 opsd=opsd, opsd_bundle=opsd_bundle,
             )

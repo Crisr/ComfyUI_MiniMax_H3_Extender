@@ -66,8 +66,9 @@ function currentClipCardWidth(runtime) {
 }
 
 function progressFocusIndex(runtime, activeIndex) {
-    // A selected clip is the user's current focus. Progress must not scroll it
-    // away while a pass renders; without a selection, follow the active clip.
+    // A selected clip pins the carousel. Progress must not scroll it away
+    // while a pass renders; without a pin or selection, follow the active clip.
+    if (runtime?.clipScrollPin != null) return null;
     if (resolveSelectedClipId(runtime?.state?.clips, runtime?.selectedClipId)) return null;
     return Math.max(0, Number(activeIndex) || 0);
 }
@@ -166,6 +167,11 @@ const PROJECT_WIDGETS = [
     "refine_steps",
     "refine_denoise",
     "refine_upscaler",
+    "steppe_refine_enabled",
+    "steppe_model",
+    "steppe_steps",
+    "steppe_guidance",
+    "steppe_hff",
     "context_protection",
     "protection_keystone",
     "protection_capstone",
@@ -210,27 +216,46 @@ function persistRefineSettingsOpen(node, runtime, open) {
     captureNativeWorkflowState(node, runtime);
 }
 
-// DENSEREFINE and REFINE are exclusive and share the same settings panel, so
-// the layout cost is the same for either.
+function steppeSettingsOpenFromNode(node) {
+    return boolValue(node?.properties?.h3_steppe_settings_open, false);
+}
+
+function persistSteppeSettingsOpen(node, runtime, open) {
+    const next = Boolean(open);
+    if (runtime) runtime.steppeSettingsOpen = next;
+    if (!node.properties || typeof node.properties !== "object") node.properties = {};
+    node.properties.h3_steppe_settings_open = next;
+    notifyWorkflowChanged(node, runtime);
+    captureNativeWorkflowState(node, runtime);
+}
+
+// STEPPEREFINE and REFINE are exclusive and share the toolbar row.
 function upscalePanelExtra(state) {
     return state?.refine_enabled ? 66 : 0;
 }
 
-// The two refine modes are exclusive: DENSEREFINE is the same refine pass with
-// full attention, so it implies REFINE and REPLACE its label.
+// The two refine modes are exclusive: STEPPEREFINE doubles the video latent
+// with Steppe instead of sampling H3 again, so it implies REFINE and replaces
+// its label.
 function toggleUpscaleMode(current, target) {
     const refineOn = Boolean(current?.refine_enabled);
-    const denseOn = Boolean(current?.dense_refine_enabled);
-    if (target === "dense") {
-        const next = !(denseOn && refineOn);
-        return { refine_enabled: next, dense_refine_enabled: next };
+    const steppeOn = Boolean(current?.steppe_refine_enabled);
+    if (target === "steppe") {
+        // Turning STEPPEREFINE off keeps REFINE on, so the H3 refine pass
+        // takes over again instead of leaving both modes dark.
+        return { refine_enabled: true, steppe_refine_enabled: !steppeOn };
     }
     if (target === "refine") {
-        // Pressing REFINE while DENSEREFINE runs swaps to the sparse pass.
-        const next = denseOn ? true : !refineOn;
-        return { refine_enabled: next, dense_refine_enabled: false };
+        // Pressing REFINE while STEPPEREFINE runs swaps back to the H3 pass.
+        const next = steppeOn ? true : !refineOn;
+        return { refine_enabled: next, steppe_refine_enabled: false };
     }
-    return { refine_enabled: refineOn, dense_refine_enabled: denseOn };
+    return { refine_enabled: refineOn, steppe_refine_enabled: steppeOn };
+}
+
+// STEPPEREFINE is always one 2x Steppe pass; the REFINE scale does not apply.
+function refineScaleForState(state, fallback) {
+    return state?.steppe_refine_enabled ? 2.0 : Number(fallback ?? 1.5);
 }
 
 function ref2vaIndependentMode(state) {
@@ -1982,11 +2007,11 @@ function currentRefineTargetResolution(node, runtime) {
     if (!base) return null;
     const refineOn = boolValue(getWidget(node, "refine_enabled")?.value, false);
     if (!refineOn) return { width: base.width, height: base.height };
-    return refinedResolutionFromBase(
-        base.width,
-        base.height,
-        Number(runtime?.refineScaleWidget?.value ?? 1.5),
-    );
+    const steppeOn = boolValue(getWidget(node, "steppe_refine_enabled")?.value, false);
+    const scale = steppeOn
+        ? 2.0
+        : Number(runtime?.refineScaleWidget?.value ?? 1.5);
+    return refinedResolutionFromBase(base.width, base.height, scale);
 }
 
 function autoResolutionFromDimensions(srcWidth, srcHeight, megapixels) {
@@ -2315,8 +2340,16 @@ function wrapResolutionWidgetCallbacks(node, runtime) {
         .lg-node-widget:has([name="refine_denoise"]),
         .lg-node-widget:has([aria-label="refine_upscaler"]),
         .lg-node-widget:has([name="refine_upscaler"]),
-        .lg-node-widget:has([aria-label="dense_refine_enabled"]),
-        .lg-node-widget:has([name="dense_refine_enabled"]),
+        .lg-node-widget:has([aria-label="steppe_refine_enabled"]),
+        .lg-node-widget:has([name="steppe_refine_enabled"]),
+        .lg-node-widget:has([aria-label="steppe_model"]),
+        .lg-node-widget:has([name="steppe_model"]),
+        .lg-node-widget:has([aria-label="steppe_steps"]),
+        .lg-node-widget:has([name="steppe_steps"]),
+        .lg-node-widget:has([aria-label="steppe_guidance"]),
+        .lg-node-widget:has([name="steppe_guidance"]),
+        .lg-node-widget:has([aria-label="steppe_hff"]),
+        .lg-node-widget:has([name="steppe_hff"]),
         .lg-node-widget:has([aria-label="reserved_float"]),
         .lg-node-widget:has([name="reserved_float"]),
         .lg-node-widget:has([aria-label="reserved_choice"]),
@@ -6410,6 +6443,12 @@ function render(node, runtime) {
     const { state, cards, counter, status } = runtime;
     // A selection survives renders only while its clip still exists.
     runtime.selectedClipId = resolveSelectedClipId(state.clips, runtime.selectedClipId);
+    // The pin belongs to one clip list. Switching MODE or loading a project
+    // replaces the array, so drop a pin that no longer describes this strip.
+    if (runtime.clipPinClips !== state.clips) {
+        runtime.clipPinClips = state.clips;
+        runtime.clipScrollPin = null;
+    }
     if (runtime.addButton) runtime.addButton.textContent = addButtonLabel(runtime.selectedClipId);
     if (runtime.removeButton) runtime.removeButton.textContent = removeButtonLabel(runtime.selectedClipId);
     // ComfyUI's configure() writes widget values after buildUi, so repair again
@@ -6420,7 +6459,11 @@ function render(node, runtime) {
     capturePromptUiState(runtime);
     // Emptying the strip collapses scrollWidth, so the browser would reset the
     // carousel to clip 1. Save the offset and restore it after the rebuild.
-    const savedClipScroll = clampClipScrollLeft(cards.scrollLeft, cards.scrollWidth, cards.clientWidth);
+    const savedClipScroll = clampClipScrollLeft(
+        runtime.clipScrollPin != null ? runtime.clipScrollPin : cards.scrollLeft,
+        cards.scrollWidth,
+        cards.clientWidth
+    );
     cards.replaceChildren();
 
     const fl2vaMode = state.generation_mode === "fl2va";
@@ -6449,18 +6492,20 @@ function render(node, runtime) {
             : "OPSD is available in REF2VA only";
     }
     const refineOn = boolValue(runtime.refineEnabledWidget?.value, false);
-    const denseRefineOn = boolValue(runtime.denseRefineEnabledWidget?.value, false);
+    const steppeRefineOn = boolValue(runtime.steppeRefineEnabledWidget?.value, false)
+        && refineOn;
     const refineUiBusy = projectBusy(runtime);
     state.refine_enabled = refineOn;
-    // DENSEREFINE runs the same pass, so it owns the REFINE label while on.
-    const sparseRefineOn = refineOn && !denseRefineOn;
+    state.steppe_refine_enabled = steppeRefineOn;
+    // STEPPEREFINE replaces the H3 pass, so it owns the REFINE label while on.
+    const sparseRefineOn = refineOn && !steppeRefineOn;
     if (runtime.refineButton) {
         runtime.refineButton.disabled = refineUiBusy;
         runtime.refineButton.textContent = sparseRefineOn ? "REFINE: ON" : "REFINE: OFF";
         runtime.refineButton.title = sparseRefineOn
             ? "Direct latent upscale + refine is active; changing it invalidates generated clips"
-            : (denseRefineOn
-                ? "Refine is running as DENSEREFINE (full attention)"
+            : (steppeRefineOn
+                ? "Refine is running as STEPPEREFINE (Steppe 2x upscale)"
                 : "Enable direct latent upscale + H3 refine");
         runtime.refineButton.style.fontWeight = "700";
         runtime.refineButton.style.border = sparseRefineOn
@@ -6474,7 +6519,8 @@ function render(node, runtime) {
             : "none";
     }
     if (runtime.refinePanel) {
-        runtime.refinePanel.style.display = refineOn ? "block" : "none";
+        // STEPPEREFINE has its own panel; the H3 refine controls stay hidden.
+        runtime.refinePanel.style.display = sparseRefineOn ? "block" : "none";
         const shouldOpen = Boolean(runtime.refineSettingsOpen);
         if (runtime.refinePanel.open !== shouldOpen) runtime.refinePanel.open = shouldOpen;
     }
@@ -6499,43 +6545,66 @@ function render(node, runtime) {
         const target = currentRefineTargetResolution(node, runtime);
         const base = currentBaseResolution(node, runtime);
         const refineOn = boolValue(getWidget(node, "refine_enabled")?.value, false);
-        const scale = Math.max(1.0, Number(runtime.refineScaleWidget?.value ?? 1.5));
+        const scale = refineScaleForState(
+            { steppe_refine_enabled: steppeRefineOn },
+            runtime.refineScaleWidget?.value,
+        );
         runtime.refineTargetLabel.textContent = target
             ? `Final video: ${target.width} × ${target.height}`
             : "Final video: Auto (set on run)";
         runtime.refineTargetLabel.title = base
             ? (refineOn
-                ? `Base ${base.width} × ${base.height} → Refine ×${scale} → ${target.width} × ${target.height}`
+                ? `Base ${base.width} × ${base.height} → ${steppeRefineOn ? "Steppe" : "Refine"} ×${scale} → ${target.width} × ${target.height}`
                 : `Base ${base.width} × ${base.height}`)
             : "Auto resolution comes from the reference image. The server resolves it when the run starts.";
     }
-    // DENSEREFINE reuses the Refine settings; only the attention inside the
-    // refine pass changes, so the button just mirrors the shared state.
-    const denseOn = boolValue(runtime.denseRefineEnabledWidget?.value, false);
-    const denseUiBusy = projectBusy(runtime);
-    state.dense_refine_enabled = denseOn;
-    if (runtime.denseRefineButton) {
-        const denseActive = boolValue(runtime.state.dense_refine_enabled, false);
-        runtime.denseRefineButton.disabled = denseUiBusy;
-        runtime.denseRefineButton.textContent = denseActive ? "DENSEREFINE: ON" : "DENSEREFINE: OFF";
-        const denseTip = denseActive
-            ? "Refine runs with full attention at the Refine settings above; sparse attention is off for that pass"
-            : "Refine with full attention. Same settings as REFINE, without sparse attention";
-        runtime.denseRefineButton.title = denseTip;
-        if (runtime.denseRefineSlot) {
-            runtime.denseRefineSlot.title = denseTip;
-            runtime.denseRefineSlot.style.cursor = "default";
+    // STEPPEREFINE owns its own settings panel and hides the H3 refine panel.
+    if (runtime.steppeRefinePanel) {
+        runtime.steppeRefinePanel.style.display = steppeRefineOn ? "block" : "none";
+        const shouldOpen = Boolean(runtime.steppeSettingsOpen);
+        if (runtime.steppeRefinePanel.open !== shouldOpen) {
+            runtime.steppeRefinePanel.open = shouldOpen;
         }
-        runtime.denseRefineButton.style.fontWeight = "700";
-        runtime.denseRefineButton.style.opacity = denseUiBusy ? ".45" : "1";
-        runtime.denseRefineButton.style.pointerEvents = denseUiBusy ? "none" : "auto";
-        runtime.denseRefineButton.style.border = denseActive
+    }
+    if (runtime.steppeModelInput) {
+        runtime.steppeModelInput.value = String(runtime.steppeModelWidget?.value ?? "4step");
+        runtime.steppeModelInput.disabled = refineUiBusy;
+    }
+    if (runtime.steppeStepsInput) {
+        runtime.steppeStepsInput.value = String(runtime.steppeStepsWidget?.value ?? 0);
+        runtime.steppeStepsInput.disabled = refineUiBusy;
+    }
+    if (runtime.steppeGuidanceInput) {
+        runtime.steppeGuidanceInput.value = String(runtime.steppeGuidanceWidget?.value ?? 1.0);
+        runtime.steppeGuidanceInput.disabled = refineUiBusy;
+    }
+    if (runtime.steppeHffInput) {
+        runtime.steppeHffInput.value = String(runtime.steppeHffWidget?.value ?? -1.0);
+        runtime.steppeHffInput.disabled = refineUiBusy;
+    }
+    const steppeUiBusy = projectBusy(runtime);
+    if (runtime.steppeRefineButton) {
+        const steppeActive = boolValue(runtime.state.steppe_refine_enabled, false);
+        runtime.steppeRefineButton.disabled = steppeUiBusy;
+        runtime.steppeRefineButton.textContent = steppeActive ? "STEPPEREFINE: ON" : "STEPPEREFINE: OFF";
+        const steppeTip = steppeActive
+            ? "Steppe 2x upscale replaces the H3 refine pass; the settings panel below controls it"
+            : "Refine with one Steppe 2x latent upscale instead of a second H3 sampling pass";
+        runtime.steppeRefineButton.title = steppeTip;
+        if (runtime.steppeRefineSlot) {
+            runtime.steppeRefineSlot.title = steppeTip;
+            runtime.steppeRefineSlot.style.cursor = "default";
+        }
+        runtime.steppeRefineButton.style.fontWeight = "700";
+        runtime.steppeRefineButton.style.opacity = steppeUiBusy ? ".45" : "1";
+        runtime.steppeRefineButton.style.pointerEvents = steppeUiBusy ? "none" : "auto";
+        runtime.steppeRefineButton.style.border = steppeActive
             ? "1px solid rgba(120,204,196,.78)"
             : "1px solid rgba(255,255,255,.18)";
-        runtime.denseRefineButton.style.background = denseActive
+        runtime.steppeRefineButton.style.background = steppeActive
             ? "rgba(36,110,112,.38)"
             : "rgba(255,255,255,.055)";
-        runtime.denseRefineButton.style.boxShadow = denseActive
+        runtime.steppeRefineButton.style.boxShadow = steppeActive
             ? "0 0 0 1px rgba(72,150,148,.18) inset"
             : "none";
     }
@@ -7551,6 +7620,7 @@ function render(node, runtime) {
             if (event.target?.closest?.("input,textarea,select,button,a")) return;
             if (String(runtime.selectedClipId || "") === String(clip.id)) return;
             runtime.selectedClipId = String(clip.id);
+            runtime.clipScrollPin = cards.scrollLeft;
             runtime.statusText = `Clip ${index + 1} selected — Insert Clip copies its settings`;
             render(node, runtime);
         });
@@ -7558,7 +7628,11 @@ function render(node, runtime) {
         restorePromptUiState(prompt, runtime, clip.id);
     });
 
-    cards.scrollLeft = clampClipScrollLeft(savedClipScroll, cards.scrollWidth, cards.clientWidth);
+    cards.scrollLeft = clampClipScrollLeft(
+        runtime.clipScrollPin != null ? runtime.clipScrollPin : savedClipScroll,
+        cards.scrollWidth,
+        cards.clientWidth
+    );
     syncClipFooter(runtime);
 
     // Re-measure after layout: a progress render can run while the widget is
@@ -7919,7 +7993,11 @@ function buildUi(node) {
     const refineStepsWidget = getWidget(node, "refine_steps") || { name: "refine_steps", value: 4 };
     const refineDenoiseWidget = getWidget(node, "refine_denoise") || { name: "refine_denoise", value: 0.30 };
     const refineUpscalerWidget = getWidget(node, "refine_upscaler") || { name: "refine_upscaler", value: "learned" };
-    const denseRefineEnabledWidget = getWidget(node, "dense_refine_enabled") || { name: "dense_refine_enabled", value: false };
+    const steppeRefineEnabledWidget = getWidget(node, "steppe_refine_enabled") || { name: "steppe_refine_enabled", value: false };
+    const steppeModelWidget = getWidget(node, "steppe_model") || { name: "steppe_model", value: "4step" };
+    const steppeStepsWidget = getWidget(node, "steppe_steps") || { name: "steppe_steps", value: 0 };
+    const steppeGuidanceWidget = getWidget(node, "steppe_guidance") || { name: "steppe_guidance", value: 1.0 };
+    const steppeHffWidget = getWidget(node, "steppe_hff") || { name: "steppe_hff", value: -1.0 };
     const reservedFloatWidget = getWidget(node, "reserved_float");
     const reservedChoiceWidget = getWidget(node, "reserved_choice");
     const reservedIntWidget = getWidget(node, "reserved_int");
@@ -7936,7 +8014,11 @@ function buildUi(node) {
     if (getWidget(node, "refine_steps")) hideNativeWidget(node, refineStepsWidget);
     if (getWidget(node, "refine_denoise")) hideNativeWidget(node, refineDenoiseWidget);
     if (getWidget(node, "refine_upscaler")) hideNativeWidget(node, refineUpscalerWidget);
-    if (getWidget(node, "dense_refine_enabled")) hideNativeWidget(node, denseRefineEnabledWidget);
+    if (getWidget(node, "steppe_refine_enabled")) hideNativeWidget(node, steppeRefineEnabledWidget);
+    if (getWidget(node, "steppe_model")) hideNativeWidget(node, steppeModelWidget);
+    if (getWidget(node, "steppe_steps")) hideNativeWidget(node, steppeStepsWidget);
+    if (getWidget(node, "steppe_guidance")) hideNativeWidget(node, steppeGuidanceWidget);
+    if (getWidget(node, "steppe_hff")) hideNativeWidget(node, steppeHffWidget);
     if (reservedFloatWidget) hideNativeWidget(node, reservedFloatWidget);
     if (reservedChoiceWidget) hideNativeWidget(node, reservedChoiceWidget);
     if (reservedIntWidget) hideNativeWidget(node, reservedIntWidget);
@@ -7957,12 +8039,12 @@ function buildUi(node) {
 
     const state = parseState(jsonWidget.value);
     state.refine_enabled = boolValue(refineEnabledWidget.value, false);
-    state.dense_refine_enabled = boolValue(denseRefineEnabledWidget.value, false);
+    state.steppe_refine_enabled = boolValue(steppeRefineEnabledWidget.value, false);
     // The two refine modes are exclusive. A hand-edited workflow that carries
-    // both keeps the established sparse Refine path and drops DenseRefine.
-    if (state.refine_enabled && state.dense_refine_enabled) {
-        denseRefineEnabledWidget.value = false;
-        state.dense_refine_enabled = false;
+    // both keeps the established H3 Refine path and drops STEPPEREFINE.
+    if (state.refine_enabled && state.steppe_refine_enabled) {
+        steppeRefineEnabledWidget.value = false;
+        state.steppe_refine_enabled = false;
     }
     // Initial node construction can happen before a saved workflow has been
     // configured. This state is display-only until loadedGraphNode hydrates it
@@ -8197,11 +8279,10 @@ function buildUi(node) {
         }
         refineEnabledWidget.value = next;
         runtime.state.refine_enabled = next;
-        if (next) {
-            // The two refine modes are exclusive and share the settings below.
-            denseRefineEnabledWidget.value = false;
-            runtime.state.dense_refine_enabled = false;
-        }
+        // REFINE is the H3 pass: it always clears the STEPPEREFINE switch, so a
+        // refine OFF never leaves the Steppe button showing ON.
+        steppeRefineEnabledWidget.value = false;
+        runtime.state.steppe_refine_enabled = false;
         invalidateRefineUi(next ? "Latent Refine ON • generated clips invalidated" : "Latent Refine OFF • generated clips invalidated");
     });
 
@@ -8318,44 +8399,156 @@ function buildUi(node) {
         requestAnimationFrame(() => syncDomHeight(node, runtime, true));
     });
 
-    // DENSEREFINE shares the REFINE settings above, so it needs no panel of its
-    // own: the button only flips which attention runs inside that pass.
-    const denseRefineButton = document.createElement("button");
-    denseRefineButton.type = "button";
-    denseRefineButton.title = "Refine with full attention. Same settings as REFINE, without sparse attention";
-    denseRefineButton.style.fontWeight = "700";
-    const denseRefineSlot = document.createElement("span");
-    denseRefineSlot.style.display = "inline-flex";
-    denseRefineSlot.style.alignItems = "center";
-    denseRefineSlot.append(denseRefineButton);
-    denseRefineButton.addEventListener("click", (e) => {
+    // STEPPEREFINE replaces the H3 refine pass, so it carries its own settings
+    // panel; the REFINE panel above stays hidden while it runs.
+    const initialSteppeSettingsOpen = steppeSettingsOpenFromNode(node);
+    const steppeRefinePanel = document.createElement("details");
+    steppeRefinePanel.open = initialSteppeSettingsOpen;
+    steppeRefinePanel.style.margin = "0 0 7px";
+    steppeRefinePanel.style.padding = "7px 9px";
+    steppeRefinePanel.style.border = "1px solid rgba(120,204,196,.55)";
+    steppeRefinePanel.style.borderRadius = "8px";
+    steppeRefinePanel.style.background = "rgba(24,86,88,.22)";
+    steppeRefinePanel.style.boxShadow = "0 0 0 1px rgba(72,150,148,.10) inset";
+    steppeRefinePanel.style.display = "none";
+    const steppeSummary = document.createElement("summary");
+    steppeSummary.textContent = "⚙  STEPPEREFINE SETTINGS";
+    steppeSummary.title = "Steppe model, steps, guidance and hff for the 2x latent upscale";
+    steppeSummary.style.cursor = "pointer";
+    steppeSummary.style.fontSize = "12px";
+    steppeSummary.style.fontWeight = "750";
+    steppeSummary.style.letterSpacing = ".035em";
+    steppeSummary.style.padding = "2px 1px";
+    steppeSummary.style.userSelect = "none";
+    const steppeControls = document.createElement("div");
+    steppeControls.style.display = "flex";
+    steppeControls.style.flexWrap = "wrap";
+    steppeControls.style.alignItems = "center";
+    steppeControls.style.gap = "10px 14px";
+    steppeControls.style.padding = "9px 1px 2px";
+    const steppeLabel = (labelText) => {
+        const label = document.createElement("label");
+        label.style.fontSize = "11px";
+        label.style.fontWeight = "600";
+        label.style.display = "flex";
+        label.style.alignItems = "center";
+        label.style.gap = "6px";
+        label.textContent = labelText;
+        return label;
+    };
+    const steppeInvalidate = () => {
+        if (boolValue(refineEnabledWidget.value, false)) {
+            invalidateRefineUi("STEPPEREFINE settings changed • generated clips invalidated");
+        }
+    };
+    const steppeNumber = (labelText, widget, min, max, step, integer = false) => {
+        const label = steppeLabel(labelText);
+        const input = document.createElement("input");
+        input.type = "number";
+        input.min = String(min);
+        input.max = String(max);
+        input.step = String(step);
+        input.value = String(widget.value);
+        input.style.width = "72px";
+        input.style.height = "24px";
+        input.style.boxSizing = "border-box";
+        input.style.padding = "2px 5px";
+        input.style.border = "1px solid rgba(255,255,255,.20)";
+        input.style.borderRadius = "5px";
+        input.style.background = "rgba(10,10,10,.50)";
+        input.addEventListener("change", () => {
+            let value = Number(input.value);
+            if (!Number.isFinite(value)) value = Number(widget.value);
+            value = Math.max(Number(min), Math.min(Number(max), value));
+            if (integer) value = Math.round(value);
+            widget.value = value;
+            input.value = String(value);
+            steppeInvalidate();
+        });
+        label.append(input);
+        steppeControls.append(label);
+        return input;
+    };
+    const steppeModelInput = (() => {
+        const label = steppeLabel("Model");
+        const select = document.createElement("select");
+        for (const option of ["4step", "base"]) {
+            const item = document.createElement("option");
+            item.value = option;
+            item.textContent = option;
+            select.append(item);
+        }
+        const initial = ["4step", "base"].includes(String(steppeModelWidget.value))
+            ? String(steppeModelWidget.value) : "4step";
+        select.value = initial;
+        // A workflow saved before this widget existed has no value yet.
+        steppeModelWidget.value = initial;
+        select.style.height = "24px";
+        select.style.padding = "2px 5px";
+        select.style.border = "1px solid rgba(255,255,255,.20)";
+        select.style.borderRadius = "5px";
+        select.style.background = "rgba(10,10,10,.50)";
+        select.addEventListener("change", () => {
+            const value = ["4step", "base"].includes(select.value) ? select.value : "4step";
+            steppeModelWidget.value = value;
+            select.value = value;
+            steppeInvalidate();
+        });
+        label.append(select);
+        steppeControls.append(label);
+        return select;
+    })();
+    const steppeStepsInput = steppeNumber("Steps", steppeStepsWidget, 0, 200, 1, true);
+    const steppeGuidanceInput = steppeNumber("Guidance", steppeGuidanceWidget, 1.0, 30.0, 0.1);
+    const steppeHffInput = steppeNumber("HFF", steppeHffWidget, -1.0, 1.0, 0.01);
+    const steppeNote = document.createElement("span");
+    steppeNote.style.fontSize = "11px";
+    steppeNote.style.fontWeight = "650";
+    steppeNote.style.opacity = ".88";
+    steppeNote.style.whiteSpace = "nowrap";
+    steppeNote.textContent = "2x spatial • audio kept";
+    steppeControls.append(steppeNote);
+    steppeRefinePanel.append(steppeSummary, steppeControls);
+    steppeRefinePanel.addEventListener("toggle", () => {
+        if (!runtime || runtime.hydrating || isH3GraphConfiguring()) return;
+        persistSteppeSettingsOpen(node, runtime, steppeRefinePanel.open);
+        requestAnimationFrame(() => syncDomHeight(node, runtime, true));
+    });
+
+    const steppeRefineButton = document.createElement("button");
+    steppeRefineButton.type = "button";
+    steppeRefineButton.title = "Refine with one Steppe 2x latent upscale instead of a second H3 sampling pass";
+    steppeRefineButton.style.fontWeight = "700";
+    const steppeRefineSlot = document.createElement("span");
+    steppeRefineSlot.style.display = "inline-flex";
+    steppeRefineSlot.style.alignItems = "center";
+    steppeRefineSlot.append(steppeRefineButton);
+    steppeRefineButton.addEventListener("click", (e) => {
         e.preventDefault();
         if (projectBusy(runtime)) return;
-        const next = toggleUpscaleMode(runtime.state, "dense");
-        if (!next.dense_refine_enabled) {
-            denseRefineEnabledWidget.value = false;
-            runtime.state.dense_refine_enabled = false;
-            runtime.statusText = "DENSEREFINE OFF • refine keeps sparse attention";
-        } else {
-            if (!boolValue(refineEnabledWidget.value, false)) {
-                // DENSEREFINE is the refine pass, so it turns REFINE on and ends
-                // with the same clip invalidation.
-                if (runtime.continueVideoSocketConnected || activeContinueVideoDescriptor(runtime)) {
-                    alert("Latent Refine 3.0 is not yet available with Clip 0 / continue_existing_video.");
-                    return;
-                }
-                refineEnabledWidget.value = true;
-                runtime.state.refine_enabled = true;
-                invalidateRefineUi("DENSEREFINE ON • generated clips invalidated");
-            }
-            denseRefineEnabledWidget.value = true;
-            runtime.state.dense_refine_enabled = true;
-            runtime.statusText = "DENSEREFINE ON • refine runs with full attention";
+        const next = toggleUpscaleMode(runtime.state, "steppe");
+        if (!next.steppe_refine_enabled) {
+            steppeRefineEnabledWidget.value = false;
+            runtime.state.steppe_refine_enabled = false;
+            runtime.statusText = "STEPPEREFINE OFF • REFINE keeps the H3 refine pass";
+            updateHidden(node, runtime);
+            captureNativeWorkflowState(node, runtime);
+            render(node, runtime);
+            requestAnimationFrame(() => syncDomHeight(node, runtime, true));
+            return;
         }
-        updateHidden(node, runtime);
-        captureNativeWorkflowState(node, runtime);
-        render(node, runtime);
-        requestAnimationFrame(() => syncDomHeight(node, runtime, true));
+        if (!boolValue(refineEnabledWidget.value, false)) {
+            if (runtime.continueVideoSocketConnected || activeContinueVideoDescriptor(runtime)) {
+                alert("Latent Refine 3.0 is not yet available with Clip 0 / continue_existing_video.");
+                return;
+            }
+            refineEnabledWidget.value = true;
+            runtime.state.refine_enabled = true;
+        }
+        steppeRefineEnabledWidget.value = true;
+        runtime.state.steppe_refine_enabled = true;
+        runtime.statusText = "STEPPEREFINE ON • Steppe 2x upscale replaces the H3 refine pass";
+        invalidateRefineUi("STEPPEREFINE ON • generated clips invalidated");
     });
 
     const add = document.createElement("button");
@@ -8459,7 +8652,7 @@ function buildUi(node) {
     status.style.maxWidth = "55%";
 
     toolbar.append(
-        modeButton, renderButton, motionButton, refineButton, denseRefineSlot, add, remove, newProjectButton,
+        modeButton, renderButton, motionButton, refineButton, steppeRefineSlot, add, remove, newProjectButton,
         saveProjectButton, loadProjectButton, interruptButton, counter, status,
         projectFileInput,
     );
@@ -8583,7 +8776,7 @@ function buildUi(node) {
     clipNumber.style.borderRadius = "8px";
     clipFooter.append(clipTrack, clipNumber);
 
-    root.append(toolbar, refinePanel, refsSection, cards, clipFooter, refFileInput, frameFileInput);
+    root.append(toolbar, refinePanel, steppeRefinePanel, refsSection, cards, clipFooter, refFileInput, frameFileInput);
 
     const restoredValidatedPrefix = validatedPrefixFromState(state);
     const runtime = {
@@ -8604,6 +8797,8 @@ function buildUi(node) {
         addButton: add,
         removeButton: remove,
         selectedClipId: null,
+        clipScrollPin: null,
+        clipPinClips: null,
         lastAddedClipId: null,
         cardWidth: CARD_WIDTH,
         clipWindow: CLIP_WINDOW,
@@ -8624,7 +8819,11 @@ function buildUi(node) {
         refineStepsWidget,
         refineDenoiseWidget,
         refineUpscalerWidget,
-        denseRefineEnabledWidget,
+        steppeRefineEnabledWidget,
+        steppeModelWidget,
+        steppeStepsWidget,
+        steppeGuidanceWidget,
+        steppeHffWidget,
         contextLengthWidget,
         audioContextLengthWidget,
         modeButton,
@@ -8638,8 +8837,14 @@ function buildUi(node) {
         refineDenoiseInput,
         refineUpscalerInput,
         refineTargetLabel,
-        denseRefineButton,
-        denseRefineSlot,
+        steppeRefineButton,
+        steppeRefineSlot,
+        steppeRefinePanel,
+        steppeSettingsOpen: initialSteppeSettingsOpen,
+        steppeModelInput,
+        steppeStepsInput,
+        steppeGuidanceInput,
+        steppeHffInput,
         pendingRefSlot: -1,
         pendingFrameClip: -1,
         pendingFrameKind: "",
@@ -8967,6 +9172,15 @@ function layoutClipCards(runtime) {
         group.style.width = `${width}px`;
         group.style.minWidth = `${width}px`;
     }
+    // Resizing cards can clamp scrollLeft (node highlight/resize). Restore the
+    // pinned offset so the visible clips do not drift.
+    if (runtime?.clipScrollPin != null && runtime.cards) {
+        runtime.cards.scrollLeft = clampClipScrollLeft(
+            runtime.clipScrollPin,
+            runtime.cards.scrollWidth,
+            runtime.cards.clientWidth
+        );
+    }
 }
 
 function syncClipFooter(runtime) {
@@ -9015,7 +9229,24 @@ function bindClipFooter(node, runtime) {
     const input = runtime?.clipNumber;
     if (!cards || !track || !thumb || !input) return;
 
-    cards.addEventListener("scroll", () => syncClipFooter(runtime), { passive: true });
+    // Any manual interaction with the strip pins the current offset, even
+    // when no clip is selected, so progress cannot recenter the view.
+    const pinFromUser = () => {
+        runtime.clipScrollPin = cards.scrollLeft;
+    };
+    cards.addEventListener("pointerdown", pinFromUser, { passive: true });
+    cards.addEventListener("wheel", pinFromUser, { passive: true });
+    track.addEventListener("pointerdown", pinFromUser, { passive: true });
+    thumb.addEventListener("pointerdown", pinFromUser, { passive: true });
+
+    cards.addEventListener("scroll", () => {
+        // While pinned, keep the pin on the user's position. Mid-rebuild the
+        // strip briefly reports zero width; that transient offset is ignored.
+        if (cards.scrollWidth > 0 && cards.childElementCount > 0) {
+            if (runtime.clipScrollPin != null) runtime.clipScrollPin = cards.scrollLeft;
+        }
+        syncClipFooter(runtime);
+    }, { passive: true });
 
     const jumpFromPointer = (event) => {
         const rect = track.getBoundingClientRect();

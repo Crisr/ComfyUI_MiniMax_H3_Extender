@@ -822,7 +822,9 @@ def _load_segment_audio(data_path, desc):
     return audio
 
 
-def _append_segment(data_path, latent, index, trim_frames, validated, manifest):
+def _append_segment(
+    data_path, latent, index, trim_frames, validated, manifest, context_latent=None
+):
     video, audio = _streams_from_latent(latent, "samples")
     _validate_batch_one(video, audio)
     if manifest.get("geometry") is not None:
@@ -846,11 +848,25 @@ def _append_segment(data_path, latent, index, trim_frames, validated, manifest):
     with open(data_path, "ab", buffering=0) as f:
         video_spec = _write_tensor_raw(f, video)
         audio_spec = _write_tensor_raw(f, audio)
+        # Base-resolution latent of this clip. A later clip uses it as Motion
+        # Context. It is stored as generated, because a Steppe/refine latent
+        # resized back to 1x loses about 17% of its detail, and the next clip
+        # then copies that softness for its whole length.
+        context_spec = None
+        if context_latent is not None:
+            context_video, context_audio = _streams_from_latent(
+                context_latent, "context latent"
+            )
+            _validate_batch_one(context_video, context_audio)
+            context_spec = {
+                "video": _write_tensor_raw(f, context_video),
+                "audio": _write_tensor_raw(f, context_audio),
+            }
         segment_end = int(f.tell())
         f.flush()
         os.fsync(f.fileno())
 
-    return {
+    desc = {
         "index": int(index),
         "validated": bool(validated),
         "frames": int(frames),
@@ -858,7 +874,10 @@ def _append_segment(data_path, latent, index, trim_frames, validated, manifest):
         "video": video_spec,
         "audio": audio_spec,
         "segment_end": segment_end,
-    }, _geometry(video, audio)
+    }
+    if context_spec is not None:
+        desc["context"] = context_spec
+    return desc, _geometry(video, audio)
 
 
 def _truncate_chain(data_path, manifest_path, manifest, index):
@@ -927,10 +946,10 @@ def _truncate_chain(data_path, manifest_path, manifest, index):
 class _LazyDiskLatent(dict):
     """Small LATENT-compatible proxy; tensors stay mmap-backed until consumed."""
 
-    def __init__(self, data_path, desc):
+    def __init__(self, data_path, desc, part="segment"):
         super().__init__()
         self.data_path = str(data_path)
-        self.desc = dict(desc)
+        self.desc = dict(desc[part]) if part != "segment" else dict(desc)
 
     def _samples(self):
         video = _load_segment_video(self.data_path, self.desc)
@@ -980,6 +999,54 @@ def _last_proxy(data_path, manifest):
     if not segments:
         raise ValueError("MiniMax H3 Disk Join: cache contains no clip.")
     return _proxy_at(data_path, manifest, len(segments) - 1)
+
+
+def last_context_proxy(cache):
+    """
+    Base 1x latent of the last cached clip, for Motion Context.
+
+    Returns None for caches written before the base latent was stored. The
+    caller then falls back to resizing the refined latent, which is softer.
+    """
+    try:
+        data_path, _, manifest = _load_manifest(cache)
+    except (ValueError, FileNotFoundError, OSError):
+        return None
+    segments = manifest.get("segments", [])
+    if not segments:
+        return None
+    desc = segments[len(segments) - 1]
+    context = desc.get("context")
+    if not isinstance(context, dict):
+        return None
+    # Guard the layout: a blob writer that truncated at a stale payload end
+    # would leave the context offsets pointing past EOF or at foreign bytes.
+    # Never feed that to the sampler; fall back to the resized refined latent.
+    try:
+        file_size = Path(data_path).stat().st_size
+        for key in ("video", "audio"):
+            spec = context.get(key)
+            if not isinstance(spec, dict):
+                return None
+            if int(spec["offset"]) + int(spec["nbytes"]) > file_size:
+                _LOG.warning(
+                    "H3 Motion Context: cached base latent of clip %d is "
+                    "truncated; using the resized refined latent instead.",
+                    len(segments),
+                )
+                return None
+        probe = _LazyDiskLatent(data_path, desc, part="context")._samples()
+        video, audio = _streams_from_latent({"samples": probe}, "context")
+        if not (torch.isfinite(video).all() and torch.isfinite(audio).all()):
+            _LOG.warning(
+                "H3 Motion Context: cached base latent of clip %d is corrupt; "
+                "using the resized refined latent instead.",
+                len(segments),
+            )
+            return None
+    except (KeyError, ValueError, OSError, RuntimeError):
+        return None
+    return _LazyDiskLatent(data_path, desc, part="context")
 
 
 def _manifest_for_first(owner_id, fps):
@@ -1120,6 +1187,7 @@ class MiniMaxH3MotionContextDiskJoin:
         generation_clip_id=None,
         first_visible_offset=0,
         segment_meta=None,
+        context_samples=None,
     ):
         data_path, manifest_path, manifest, mode, stop, index = _effective_state(
             previous_cache, run_mode, fps, unique_id
@@ -1198,6 +1266,7 @@ class MiniMaxH3MotionContextDiskJoin:
                 trim_frames=trim,
                 validated=bool(validated),
                 manifest=manifest,
+                context_latent=context_samples,
             )
             if index == 0 and int(first_visible_offset or 0) > 0:
                 visible_offset = int(first_visible_offset)
@@ -2111,6 +2180,25 @@ def _reserve_preview_temp_path(unique_id):
                 continue
         return candidate
 
+    # A reader (usually the browser holding the published preview open) can
+    # keep every rotation slot locked for hours. Never fail the render for a
+    # preview file: fall back to a fresh slot number and clean up what we can.
+    for idx in range(int(PREVIEW_ROTATION_SLOTS), int(PREVIEW_ROTATION_SLOTS) + 64):
+        candidate = _preview_temp_path(unique_id, idx)
+        if not candidate.exists():
+            _LOG.warning(
+                "H3 preview rotation: all %d slots are locked (%s); using slot %d "
+                "for node %r. Close the ComfyUI preview tab to release them.",
+                int(PREVIEW_ROTATION_SLOTS), last_error, idx, unique_id,
+            )
+            return candidate
+        try:
+            candidate.unlink()
+        except OSError as e:
+            last_error = e
+            continue
+        return candidate
+
     raise PermissionError(
         "H3 preview rotation: all preview slots are currently locked by another "
         f"process for node {unique_id!r}."
@@ -2118,10 +2206,9 @@ def _reserve_preview_temp_path(unique_id):
 
 
 def _latest_preview_temp_path(unique_id):
-    candidates = [
-        _preview_temp_path(unique_id, i) for i in range(int(PREVIEW_ROTATION_SLOTS))
-    ]
-    existing = [p for p in candidates if p.exists()]
+    root = _preview_temp_root()
+    pattern = f"h3_motion_preview_{_safe_name(unique_id)}_*.mp4"
+    existing = [p for p in root.glob(pattern) if p.is_file()]
     if not existing:
         legacy = _preview_temp_legacy_path(unique_id)
         if legacy.exists():
@@ -3297,7 +3384,18 @@ def _validated_prefix_count(segments):
 
 def _latent_payload_end(desc):
     a = desc["audio"]
-    return int(a["offset"]) + int(a["nbytes"])
+    end = int(a["offset"]) + int(a["nbytes"])
+    # The optional base-resolution context latent is written after the refined
+    # audio. It MUST be part of the latent payload end: the decoded-blob writer
+    # truncates the file at this offset, and a stale end silently deletes the
+    # context bytes (clip 2 then reads the mp4 blob as its motion context).
+    context = desc.get("context")
+    if isinstance(context, dict):
+        for key in ("video", "audio"):
+            spec = context.get(key)
+            if isinstance(spec, dict):
+                end = max(end, int(spec["offset"]) + int(spec["nbytes"]))
+    return end
 
 
 def _write_blob_raw(file_obj, source_path):
@@ -3398,7 +3496,14 @@ def _cache_candidate_render(
         )
 
     desc = dict(segments[idx])
-    latent_end = int(desc.get("latent_end", _latent_payload_end(desc)))
+    # A desc written before the base context existed can hold a latent_end that
+    # stops at the refined audio. Trusting it would truncate the context bytes
+    # and hand clip 2 an mp4 blob as its motion context, so never go below the
+    # real payload end.
+    latent_end = max(
+        int(desc.get("latent_end", 0) or 0),
+        int(_latent_payload_end(desc)),
+    )
 
     if rendered_mp4 is not None:
         # Main cache: latent payload + video-only decoded candidate. A rerender
@@ -6332,7 +6437,7 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                     status=400,
                 )
             if Path(filename).name != filename or not re.fullmatch(
-                r"h3_motion_preview_[A-Za-z0-9._-]+_[0-2]\.mp4", filename
+                r"h3_motion_preview_[A-Za-z0-9._-]+_[0-9]+\.mp4", filename
             ):
                 return web.json_response(
                     {"ok": False, "error": "Invalid H3 preview filename."}, status=400

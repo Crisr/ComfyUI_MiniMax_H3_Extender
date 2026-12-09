@@ -295,6 +295,18 @@ test("a selected clip keeps the carousel in place during progress", () => {
     assert.equal(ctx.progressFocusIndex(runtime, 1), 1);
 });
 
+test("a pinned carousel ignores progress focus", () => {
+    const ctx = contextFor();
+    const clips = [0, 1, 2].map((i) => ctx.newClip(i));
+    const runtime = { state: { clips }, selectedClipId: null, clipScrollPin: 240 };
+
+    assert.equal(ctx.progressFocusIndex(runtime, 2), null);
+    runtime.clipScrollPin = 0;
+    assert.equal(ctx.progressFocusIndex(runtime, 2), null);
+    runtime.clipScrollPin = null;
+    assert.equal(ctx.progressFocusIndex(runtime, 2), 2);
+});
+
 test("a zero-width measurement reuses the last card width", () => {
     const ctx = contextFor();
 

@@ -67,6 +67,11 @@ from .patcher_keepalive import keep_loaded_patcher
 from .motion_context_ram import MiniMaxH3MotionContextRAM, _streams_from_latent
 from .latent_refine_engine import upscale_for_refine, preserve_first_pass_audio
 from .latent_upscaler import normalize_upscaler_method, target_dimensions
+from .steppe_refine import (
+    SCALE as STEPPE_SCALE,
+    upscale_for_steppe_refine,
+    settings_payload as steppe_settings_payload,
+)
 from .prompt_bridge import MAX_PROMPTS, PROMPT_PACK_TYPE, _prompt_pack_signature
 from .reference_bridge import MAX_REFERENCE_SLOTS, REF_PACK_TYPE
 from .motion_context_disk import (
@@ -87,6 +92,7 @@ from .motion_context_disk import (
     _cache_size_mb,
     _load_manifest_from_paths,
     latent_at,
+    last_context_proxy,
     _manifest_for_first,
     _truncate_chain,
     _final_frame_count,
@@ -124,7 +130,7 @@ from .ref2va_independent import (
     run as _run_ref2va_independent,
 )
 
-BUILD = "minimax-h3-extender-v3.0.12"
+BUILD = "minimax-h3-extender-v3.1.3"
 _LOG = logging.getLogger(__name__)
 FPS = 24
 AUDIO_LATENT_FPS = 40
@@ -2603,7 +2609,6 @@ def _sample_h3(
     denoise: float,
     sigmas=None,
     protection=None,
-    dense_attention: bool = False,
     vram_tag: str = "",
 ):
     guider = _BasicGuider(model)
@@ -2650,17 +2655,6 @@ def _sample_h3(
         return preview_callback(*args, **kwargs)
 
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
-    # DenseRefine: ask every Veda patch on this patcher for the model's own
-    # full attention. The key rides in transformer_options, so it only reaches
-    # this sampling run, and it is removed again below.
-    dense_options = None
-    dense_restore = None
-    if dense_attention:
-        model_options = getattr(model, "model_options", None)
-        if isinstance(model_options, dict):
-            dense_options = model_options.setdefault("transformer_options", {})
-            dense_restore = dense_options.get("veda_force_dense")
-            dense_options["veda_force_dense"] = True
     try:
         samples = guider.sample(
             noise,
@@ -2673,11 +2667,6 @@ def _sample_h3(
             seed=int(seed),
         )
     finally:
-        if dense_options is not None:
-            if dense_restore is None:
-                dense_options.pop("veda_force_dense", None)
-            else:
-                dense_options["veda_force_dense"] = dense_restore
         # Runs also on interrupt: the entry must stay bound to a live patcher.
         keep_loaded_patcher(model)
     if protection is not None:
@@ -2692,10 +2681,21 @@ def _sample_h3(
 
 
 
-def _refine_settings_payload(enabled, scale, steps, denoise, external_sigmas=None, upscaler="learned", dense=False):
+def _refine_settings_payload(enabled, scale, steps, denoise, external_sigmas=None, upscaler="learned", steppe=None):
     enabled = bool(enabled)
     if not enabled:
         return {"enabled": False}
+    # STEPPEREFINE does not sample H3, so scale, steps, denoise, sigmas and the
+    # pixel upscaler cannot change its pixels. Only the Steppe settings enter
+    # the cache signature, so moving the REFINE controls cannot invalidate a
+    # Steppe chain.
+    if steppe is not None:
+        return {
+            "enabled": True,
+            "mode": "steppe",
+            "scale": round(float(STEPPE_SCALE), 6),
+            "steppe": dict(steppe),
+        }
     sig_count = int(external_sigmas.numel()) if torch.is_tensor(external_sigmas) else 0
     sig_signature = ""
     if torch.is_tensor(external_sigmas):
@@ -2715,10 +2715,6 @@ def _refine_settings_payload(enabled, scale, steps, denoise, external_sigmas=Non
     method = str(upscaler or "learned").strip().lower()
     if method != "learned":
         payload["upscaler"] = method
-    # Dense and sparse attention produce different pixels, so the two passes
-    # must never share a cache entry.
-    if dense:
-        payload["attention"] = "dense"
     return payload
 
 
@@ -2876,10 +2872,25 @@ def _refine_ref2va_sample(
     context_length="22", audio_context_length=0,
     protection_source_latent=None, protection_settings=None,
     protection_source_id=None, protection_source_index=None,
-    refine_upscaler="learned", dense_attention=False,
+    refine_upscaler="learned", steppe_settings=None,
     opsd=None, opsd_bundle=None,
 ):
     """Direct upscale+refine; returns the sole final sample and refine trim."""
+    if steppe_settings is not None:
+        # STEPPEREFINE: one Steppe pass replaces the H3 refine pass entirely.
+        # No conditioning, Motion Context or protection applies to it.
+        _refine_progress(
+            owner, clip_index, clip_count,
+            f"Steppe refining clip {clip_index + 1}/{clip_count}",
+        )
+        _release_models_before_refine(clip_model)
+        _log_vram_state("steppe ref2va pre-load")
+        refined, out_w, out_h = upscale_for_steppe_refine(
+            sampled,
+            steppe_settings,
+            progress=lambda msg: _refine_progress(owner, clip_index, clip_count, msg),
+        )
+        return refined, None, out_w, out_h
     _refine_progress(owner, clip_index, clip_count, f"Latent upscale clip {clip_index + 1}/{clip_count}")
     up_latent, out_w, out_h, first_audio = upscale_for_refine(
         sampled,
@@ -2959,13 +2970,13 @@ def _refine_ref2va_sample(
             str(context_length), int(audio_context_length),
         )
     _refine_progress(owner, clip_index, clip_count,
-                     f"{'Dense refining' if dense_attention else 'Refining'} clip {clip_index + 1}/{clip_count}")
+                     f"Refining clip {clip_index + 1}/{clip_count}")
     _release_models_before_refine(clip_model)
     _log_vram_state("refine ref2va pre-load")
     refined = _sample_h3(
         clip_model, refine_positive, up_latent, seed, sampler_name, scheduler,
         int(refine_steps), float(refine_denoise), sigmas=refine_sigmas,
-        protection=protection_plan, dense_attention=dense_attention,
+        protection=protection_plan,
         vram_tag="refine ref2va",
     )
     refined = preserve_first_pass_audio(refined, first_audio)
@@ -2976,8 +2987,21 @@ def _refine_fl2va_sample(
     *, owner, clip_index, clip_count, sampled, clip_model, clip_text_encoder, vae,
     prompt, frame_count, first_frame, last_frame, guide_frames, seed,
     sampler_name, scheduler, refine_scale, refine_steps, refine_denoise, external_sigmas,
-    refine_upscaler="learned", dense_attention=False,
+    refine_upscaler="learned", steppe_settings=None,
 ):
+    if steppe_settings is not None:
+        _refine_progress(
+            owner, clip_index, clip_count,
+            f"Steppe refining clip {clip_index + 1}/{clip_count}",
+        )
+        _release_models_before_refine(clip_model)
+        _log_vram_state("steppe fl2va pre-load")
+        refined, out_w, out_h = upscale_for_steppe_refine(
+            sampled,
+            steppe_settings,
+            progress=lambda msg: _refine_progress(owner, clip_index, clip_count, msg),
+        )
+        return refined, out_w, out_h
     _refine_progress(owner, clip_index, clip_count, f"Latent upscale clip {clip_index + 1}/{clip_count}")
     up_latent, out_w, out_h, first_audio = upscale_for_refine(
         sampled,
@@ -2991,13 +3015,12 @@ def _refine_fl2va_sample(
     )
     refine_sigmas = _resolve_sample_sigmas(external_sigmas, float(refine_denoise))
     _refine_progress(owner, clip_index, clip_count,
-                     f"{'Dense refining' if dense_attention else 'Refining'} clip {clip_index + 1}/{clip_count}")
+                     f"Refining clip {clip_index + 1}/{clip_count}")
     _release_models_before_refine(clip_model)
     _log_vram_state("refine fl2va pre-load")
     refined = _sample_h3(
         clip_model, refine_positive, up_latent, seed, sampler_name, scheduler,
         int(refine_steps), float(refine_denoise), sigmas=refine_sigmas,
-        dense_attention=dense_attention,
         vram_tag="refine fl2va",
     )
     return preserve_first_pass_audio(refined, first_audio), out_w, out_h
@@ -5203,7 +5226,8 @@ PROJECT_SETTING_NAMES = (
     "context_protection", "protection_keystone", "protection_capstone",
     "protection_late_step", "protection_noise_strength", "protection_noise_ease",
     "protection_noise_fade", "protection_audio_feather", "protection_late_lock_slots",
-    "dense_refine_enabled",
+    "steppe_refine_enabled", "steppe_model", "steppe_steps", "steppe_guidance",
+    "steppe_hff",
 )
 
 
@@ -5448,20 +5472,18 @@ class MiniMaxH3Extender:
                 "BOOLEAN",
                 {"default": True, "tooltip": "Ease Context Noise toward zero at the newest held slot."},
             ),
-            # Appended after every legacy widget. DenseRefine runs the same
-            # latent refine pass as REFINE, with the same scale, steps, denoise
-            # and upscaler, but asks for the model's own full attention instead
-            # of Veda's sparse approximation. The frontend presents it as the
-            # DENSEREFINE button, exclusive with REFINE.
-            "dense_refine_enabled": (
+            # Appended after every legacy widget. STEPPEREFINE skips the H3
+            # refine pass and runs one Steppe 2x latent upscale instead. The
+            # frontend presents it as the STEPPEREFINE button, exclusive with
+            # REFINE.
+            "steppe_refine_enabled": (
                 "BOOLEAN",
-                {"default": False, "tooltip": "Refine with full attention. Same settings as REFINE, without sparse attention. Slower at small sizes; faster and lighter when Veda runs out of VRAM. Changing this invalidates generated clips."},
+                {"default": False, "tooltip": "2x Steppe latent upscale after the first pass, decoded directly by the H3 VAE. No second H3 sample. Changing this invalidates generated clips."},
             ),
-            # Reserved widget slots. DenseRefine replaced the old four-widget
-            # RECAVSR block, and ComfyUI restores saved widget values by
-            # position. These keep every widget after them in place for
-            # projects saved before the switch. The frontend hides them and
-            # nothing reads them.
+            # Reserved widget slots. ComfyUI restores saved widget values by
+            # position, so these keep every widget after them in place for
+            # projects saved before the old RECAVSR block was removed. The
+            # frontend hides them and nothing reads them.
             "reserved_float": (
                 "FLOAT",
                 {"default": 2.0, "min": 1.0, "max": 4.0, "step": 0.05},
@@ -5505,6 +5527,25 @@ class MiniMaxH3Extender:
             "ref2va_render": (
                 ["normal", "opsd"],
                 {"default": "normal", "tooltip": "REF2VA render path. 'normal' keeps the current sampler. 'opsd' uses the optional H3 CodecOPSD sparse-attention path and its adapter. FL2VA always uses 'normal'."},
+            ),
+            # Appended after every other widget, for the same positional
+            # compatibility reason. STEPPEREFINE always doubles the video
+            # latent; these four settings control that Steppe pass only.
+            "steppe_model": (
+                ["4step", "base"],
+                {"default": "4step", "tooltip": "Steppe H3 video upscaler. '4step' is the distilled model (4 steps, shift 1). 'base' is the 30-step model and much slower. Missing files download once from Hugging Face."},
+            ),
+            "steppe_steps": (
+                "INT",
+                {"default": 0, "min": 0, "max": 200, "step": 1, "tooltip": "Steppe sampling steps. 0 = model default: 4 for 4step (1-4 supported) and 30 for base. Changing this invalidates generated clips."},
+            ),
+            "steppe_guidance": (
+                "FLOAT",
+                {"default": 1.0, "min": 1.0, "max": 30.0, "step": 0.1, "tooltip": "Steppe guidance. 1 = off, the stable default. Changing this invalidates generated clips."},
+            ),
+            "steppe_hff": (
+                "FLOAT",
+                {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01, "tooltip": "Target high-frequency detail, 0-1. -1 = no hff, the model decides. Changing this invalidates generated clips."},
             ),
         }
 
@@ -5732,7 +5773,11 @@ class MiniMaxH3Extender:
         refine_denoise=0.30,
         refine_upscaler="learned",
         color_match=None,
-        dense_refine_enabled=False,
+        steppe_refine_enabled=False,
+        steppe_model="4step",
+        steppe_steps=0,
+        steppe_guidance=1.0,
+        steppe_hff=-1.0,
     ):
         if fl2va_model is None:
             raise ValueError(
@@ -5789,14 +5834,22 @@ class MiniMaxH3Extender:
 
         cache_resolution = _resolution_from_manifest(manifest)
         previous_cache_resolution = None
+        steppe_refine_enabled = bool(steppe_refine_enabled) and bool(refine_enabled)
+        steppe_payload = (
+            steppe_settings_payload(steppe_model, steppe_steps, steppe_guidance, steppe_hff)
+            if steppe_refine_enabled else None
+        )
         expected_cache_width, expected_cache_height = (
-            target_dimensions(resolved_width, resolved_height, refine_scale)
+            target_dimensions(
+                resolved_width,
+                resolved_height,
+                STEPPE_SCALE if steppe_payload is not None else refine_scale,
+            )
             if refine_enabled else (resolved_width, resolved_height)
         )
-        dense_refine_enabled = bool(dense_refine_enabled) and bool(refine_enabled)
         refine_payload = _refine_settings_payload(
             refine_enabled, refine_scale, refine_steps, refine_denoise, sigmas,
-            upscaler=refine_upscaler, dense=dense_refine_enabled,
+            upscaler=refine_upscaler, steppe=steppe_payload,
         )
         if manifest.get("segments"):
             geometry_changed = bool(
@@ -6119,7 +6172,7 @@ class MiniMaxH3Extender:
                     seed=cfg["seed"], sampler_name=str(sampler_name), scheduler=str(scheduler),
                     refine_scale=refine_scale, refine_steps=refine_steps, refine_denoise=refine_denoise,
                     refine_upscaler=refine_upscaler,
-                    dense_attention=dense_refine_enabled,
+                    steppe_settings=steppe_payload,
                     external_sigmas=sigmas,
                 )
                 del first_pass
@@ -6397,7 +6450,7 @@ class MiniMaxH3Extender:
         protection_late_step=1,
         protection_noise_strength=0.5,
         protection_noise_ease=True,
-        dense_refine_enabled=False,
+        steppe_refine_enabled=False,
         reserved_float=2.0,
         reserved_choice="none",
         reserved_int=42,
@@ -6405,6 +6458,10 @@ class MiniMaxH3Extender:
         protection_audio_feather=0,
         protection_late_lock_slots="both",
         ref2va_render="normal",
+        steppe_model="4step",
+        steppe_steps=0,
+        steppe_guidance=1.0,
+        steppe_hff=-1.0,
         prompt_pack=None,
         ref_pack=None,
         unique_id=None,
@@ -6421,7 +6478,11 @@ class MiniMaxH3Extender:
         refine_steps = max(1, int(refine_steps))
         refine_denoise = max(0.01, min(1.0, float(refine_denoise)))
         refine_upscaler = normalize_upscaler_method(refine_upscaler)
-        dense_refine_enabled = bool(dense_refine_enabled) and refine_enabled
+        steppe_refine_enabled = bool(steppe_refine_enabled) and refine_enabled
+        steppe_payload = (
+            steppe_settings_payload(steppe_model, steppe_steps, steppe_guidance, steppe_hff)
+            if steppe_refine_enabled else None
+        )
         external_sigmas = kwargs.get("sigmas")
         sample_sigmas = _resolve_sample_sigmas(external_sigmas, denoise)
         protection_settings = normalize_protection_settings(
@@ -6533,7 +6594,11 @@ class MiniMaxH3Extender:
                 refine_steps=refine_steps, refine_denoise=refine_denoise,
                 refine_upscaler=refine_upscaler,
                 color_match=color_match_spec,
-                dense_refine_enabled=dense_refine_enabled,
+                steppe_refine_enabled=steppe_refine_enabled,
+                steppe_model=steppe_model,
+                steppe_steps=steppe_steps,
+                steppe_guidance=steppe_guidance,
+                steppe_hff=steppe_hff,
             )
 
         if not motion_context:
@@ -6558,7 +6623,11 @@ class MiniMaxH3Extender:
                 refine_steps=refine_steps, refine_denoise=refine_denoise,
                 refine_upscaler=refine_upscaler,
                 color_match=color_match_spec,
-                dense_refine_enabled=dense_refine_enabled,
+                steppe_refine_enabled=steppe_refine_enabled,
+                steppe_model=steppe_model,
+                steppe_steps=steppe_steps,
+                steppe_guidance=steppe_guidance,
+                steppe_hff=steppe_hff,
                 render=ref2va_render,
                 opsd=opsd_session,
             )
@@ -6712,12 +6781,16 @@ class MiniMaxH3Extender:
         resolved_width = int(resolution["width"])
         resolved_height = int(resolution["height"])
         expected_cache_width, expected_cache_height = (
-            target_dimensions(resolved_width, resolved_height, refine_scale)
+            target_dimensions(
+                resolved_width,
+                resolved_height,
+                STEPPE_SCALE if steppe_payload is not None else refine_scale,
+            )
             if refine_enabled else (resolved_width, resolved_height)
         )
         refine_payload = _refine_settings_payload(
             refine_enabled, refine_scale, refine_steps, refine_denoise, external_sigmas,
-            upscaler=refine_upscaler, dense=dense_refine_enabled,
+            upscaler=refine_upscaler, steppe=steppe_payload,
         )
         refine_mode_changed = bool(
             cache_has_segments and _refine_settings_changed(manifest, refine_payload)
@@ -6831,6 +6904,7 @@ class MiniMaxH3Extender:
 
         previous_handle = None
         previous_proxy = None
+        previous_context_proxy = None
         generated = []
         statuses = []
         interrupted = False
@@ -6944,6 +7018,7 @@ class MiniMaxH3Extender:
                 )
                 previous_handle = result[0]
                 previous_proxy = result[1]
+                previous_context_proxy = last_context_proxy(previous_handle)
                 statuses.append(result[4])
                 continue
 
@@ -7000,6 +7075,7 @@ class MiniMaxH3Extender:
                 )
                 previous_handle = result[0]
                 previous_proxy = result[1]
+                previous_context_proxy = last_context_proxy(previous_handle)
                 statuses.append(result[4])
                 _send_extender_progress(
                     owner, i, len(clips), "sampling",
@@ -7282,10 +7358,17 @@ class MiniMaxH3Extender:
                         raise RuntimeError(
                             "MiniMax H3 Extender: previous cached latent is unavailable."
                         )
-                    base_context_proxy = (
-                        _resize_context_latent_spatial(previous_proxy, resolved_width, resolved_height)
-                        if refine_enabled else previous_proxy
-                    )
+                    if previous_context_proxy is not None:
+                        # Base 1x latent stored with the previous clip. Using
+                        # it keeps full detail; the resized fallback below is
+                        # only for caches written before it was stored.
+                        base_context_proxy = previous_context_proxy
+                    elif refine_enabled:
+                        base_context_proxy = _resize_context_latent_spatial(
+                            previous_proxy, resolved_width, resolved_height
+                        )
+                    else:
+                        base_context_proxy = previous_proxy
                     if protection_active:
                         source_latent = latent_at(
                             data_path, current_manifest, source_index
@@ -7406,8 +7489,10 @@ class MiniMaxH3Extender:
             )
             if base_sample_model is not clip_model:
                 del base_sample_model
+            base_context_samples = None
             if refine_enabled:
                 first_pass = sampled
+                base_context_samples = first_pass
                 sampled, refine_trim, _refine_w, _refine_h = _refine_ref2va_sample(
                     owner=owner, clip_index=i, clip_count=len(clips), sampled=first_pass,
                     clip_model=clip_model, clip_text_encoder=clip_text_encoder, vae=vae,
@@ -7418,7 +7503,7 @@ class MiniMaxH3Extender:
                     seed=cfg["seed"], sampler_name=str(sampler_name), scheduler=str(scheduler),
                     refine_scale=refine_scale, refine_steps=refine_steps, refine_denoise=refine_denoise,
                     refine_upscaler=refine_upscaler,
-                    dense_attention=dense_refine_enabled,
+                    steppe_settings=steppe_payload,
                     external_sigmas=external_sigmas, motion=(motion if clip_motion else None),
                     previous_refined_proxy=(previous_proxy if clip_motion else None),
                     context_length=context_length, audio_context_length=audio_context_length,
@@ -7454,6 +7539,7 @@ class MiniMaxH3Extender:
                 computed=(str(run_mode) == "full_batch"),
                 generation_seed=cfg["seed"],
                 first_visible_offset=int(first_visible_offset),
+                context_samples=base_context_samples,
                 segment_meta={
                     "motion_context": bool(clip_motion),
                     "protection_source": (
@@ -7464,6 +7550,7 @@ class MiniMaxH3Extender:
             )
             previous_handle = result[0]
             previous_proxy = result[1]
+            previous_context_proxy = last_context_proxy(previous_handle)
             statuses.append(result[4])
             generated.append(i)
 
@@ -7473,6 +7560,7 @@ class MiniMaxH3Extender:
             # clip into a real resumable checkpoint rather than postponing one
             # giant decode pass until the end.
             del sampled, positive, latent, clip_model, clip_text_encoder
+            del base_context_samples
 
             if str(run_mode) == "full_batch":
                 _send_extender_progress(

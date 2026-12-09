@@ -15,13 +15,17 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1] / "extender.py"
 NODE_CLASS = "MiniMaxH3Extender"
 
-# The tail added by v3.2.0 and the widget it must follow.
+# The tail added since v3.2.0 and the widget it must follow.
 LAST_LEGACY_WIDGET = "refine_upscaler"
 APPENDED_WIDGETS = (
     "protection_noise_fade",
     "protection_audio_feather",
     "protection_late_lock_slots",
     "ref2va_render",
+    "steppe_model",
+    "steppe_steps",
+    "steppe_guidance",
+    "steppe_hff",
 )
 
 
@@ -80,6 +84,16 @@ class WidgetOrderTests(unittest.TestCase):
                 self.order.index(LAST_LEGACY_WIDGET),
                 f"{name} must stay behind {LAST_LEGACY_WIDGET}",
             )
+
+    def test_steppe_refine_replaces_the_dense_refine_slot(self):
+        self.assertNotIn("dense_refine_enabled", self.order)
+        self.assertIn("steppe_refine_enabled", self.order)
+        # The rename must stay in the old DENSEREFINE position, ahead of the
+        # reserved slots, so saved DENSEREFINE values land on the new switch.
+        self.assertLess(
+            self.order.index("steppe_refine_enabled"),
+            self.order.index("reserved_float"),
+        )
 
 
 if __name__ == "__main__":

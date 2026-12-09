@@ -56,14 +56,35 @@ Full explanation and the Geiru comparison: [docs/CONTEXT_PROTECTION.md](docs/CON
 
 ---
 
-### 🚀 New: v3.1.0 — DENSEREFINE refine mode
+### 🚀 New: v3.1.3 — STEPPEREFINE refine mode
 
-A second refine button, **DENSEREFINE**, now sits right after **REFINE** in the Extender toolbar.
+A second refine button, **STEPPEREFINE**, now sits right after **REFINE** in the Extender toolbar.
 
-- **REFINE** upscales the H3 latent before sampling and runs the refine pass with Veda sparse attention.
-- **DENSEREFINE** runs the same pass with the same settings, but asks for the model's own full attention. Use it when sparse attention runs out of VRAM and would fall back to many small chunks.
+- **REFINE** upscales the H3 latent before sampling and runs a second H3 refine pass.
+- **STEPPEREFINE** skips that second H3 pass. It doubles the video latent with one **Steppe** generative upscale pass (2x), keeps the first-pass audio unchanged, and the Final Decode reads the result directly.
 
-Both buttons share the **REFINE SETTINGS** panel. They are exclusive: turning one on turns the other off. Changing either invalidates generated clips, because the refine pass writes the final latent.
+Press **STEPPEREFINE** to open its own **STEPPEREFINE SETTINGS** panel:
+
+- `steppe_model` — `4step` (distilled, the default) or `base` (30 steps, much slower). Missing model files download once from Hugging Face.
+- `steppe_steps` — `0` = model default: 4 for `4step` (1-4 supported) and 30 for `base`.
+- `steppe_guidance` — `1.0` = off.
+- `steppe_hff` — target detail, `0`-`1`. `-1` = no hff.
+
+The mode is always 2x. The REFINE scale, steps, denoise and upscaler do not apply. The two buttons are exclusive. Changing either, or any Steppe setting, invalidates generated clips.
+
+STEPPEREFINE needs the [ComfyUI-Steppe](https://github.com/TensorForger/ComfyUI-Steppe) node pack (1.4.1 or later) and the model in `models/latent_upscale_models`.
+
+Steppe reports its progress in the console. One line prints per step, for example `Steppe 4step (distilled): step 2/4`. A summary prints when the pass ends: `upscale done in 96.5 s (2 steps, 48.2 s/step; model load 3.0 s)`.
+
+Each cached clip now also stores its **base 1x latent** (about 17 MB). Clip 2 and later read that latent as Motion Context. Before v3.1.2 the context came from the upscaled latent, resized back to 1x. That round trip lost about 17% of the detail, so the next clip came out softer than the first. A clip cached by an older build has no stored base latent. Re-render Clip 1 once to store it; until then the old resize is used.
+
+v3.1.3 fixes a data-loss bug in that cache. The progressive preview writer cut the file at the end of the refined audio, which is exactly where the base latent starts. It then wrote the preview mp4 over the stored latent. Clip 2 read those bytes as Motion Context, produced an all-NaN latent, and Final Decode failed with `Input contains (near) NaN/+-Inf`. Now three guards apply:
+
+1. The payload end includes the base latent bytes.
+2. A stored end can never fall below the real payload end.
+3. A damaged or truncated base latent is ignored.
+
+A damaged clip falls back to the old resize. Delete the chain, or uncheck **Validated** on Clip 1 and render it again, to get a clean base latent.
 
 Two output fixes come with this release:
 
