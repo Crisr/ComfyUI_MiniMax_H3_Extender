@@ -31,7 +31,7 @@ test("new clips start with no explicit protection source", () => {
     assert.equal(vm.runInContext("newClip(1).protection_source", context), null);
 });
 
-test("normalization defaults a missing source to the first clip", () => {
+test("normalization defaults a missing source to the previous clip", () => {
     const context = makeContext();
     const clips = vm.runInContext(`normalizeClipList([
         { id: "a" },
@@ -43,13 +43,18 @@ test("normalization defaults a missing source to the first clip", () => {
     assert.equal(clips[2].protection_source, null);
 });
 
-test("options expose only earlier clips plus None", () => {
+test("protection source numbers map to earlier clips only", () => {
     const context = makeContext();
-    const options = vm.runInContext(
-        'protectionSourceOptions([{ id: "a" }, { id: "b" }, { id: "c" }], 2)',
+    const mapped = vm.runInContext(
+        `[
+            protectionSourceId([{ id: "a" }, { id: "b" }, { id: "c" }], 2, 1),
+            protectionSourceId([{ id: "a" }, { id: "b" }, { id: "c" }], 2, 2),
+            protectionSourceId([{ id: "a" }, { id: "b" }, { id: "c" }], 2, 3),
+            protectionSourceId([{ id: "a" }, { id: "b" }], 1, 0),
+        ]`,
         context,
     );
-    assert.deepEqual(Array.from(options, (item) => item.value), ["", "a", "b"]);
+    assert.deepEqual(Array.from(mapped), ["a", "b", null, null]);
 });
 
 test("protection widgets ship the opt-in defaults", () => {

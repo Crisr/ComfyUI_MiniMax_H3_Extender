@@ -314,3 +314,41 @@ test("a zero-width measurement reuses the last card width", () => {
     assert.equal(ctx.currentClipCardWidth({ cardWidth: 333, cards: { clientWidth: 900 }, root: { clientWidth: 0 } }), ctx.clipCardWidth(900));
     assert.equal(ctx.currentClipCardWidth({}), ctx.clipCardWidth(ctx.clipWindowWidth()));
 });
+
+test("protection source helpers map clip numbers to earlier ids", () => {
+    const ctx = contextFor();
+    const clips = [0, 1, 2].map((i) => ctx.newClip(i));
+
+    assert.equal(ctx.protectionPreviousId(clips, 0), null);
+    assert.equal(ctx.protectionPreviousId(clips, 2), clips[1].id);
+    assert.equal(ctx.protectionUsesPrevious(clips, 2, clips[1].id), true);
+    assert.equal(ctx.protectionUsesPrevious(clips, 2, clips[0].id), false);
+    assert.equal(ctx.protectionUsesPrevious(clips, 0, null), false);
+    assert.equal(ctx.protectionSourceNumber(clips, { protection_source: clips[0].id }), 1);
+    assert.equal(ctx.protectionSourceNumber(clips, { protection_source: "" }), 0);
+    assert.equal(ctx.protectionSourceId(clips, 2, 1), clips[0].id);
+    assert.equal(ctx.protectionSourceId(clips, 2, 2), clips[1].id);
+    assert.equal(ctx.protectionSourceId(clips, 2, 3), null);
+    assert.equal(ctx.protectionSourceId(clips, 2, 0), null);
+    assert.equal(ctx.protectionSourceId(clips, 0, 1), null);
+});
+
+test("new clips default their protection source to the previous clip", () => {
+    const ctx = contextFor();
+    const clips = ctx.normalizeClipList([{ prompt: "a" }, { prompt: "b" }, { prompt: "c" }]);
+
+    assert.equal(clips[0].protection_source, null);
+    assert.equal(clips[1].protection_source, clips[0].id);
+    assert.equal(clips[2].protection_source, clips[1].id);
+});
+
+test("inserting a clip points the new clip at the previous clip", () => {
+    const ctx = contextFor();
+    const clips = [0, 2].map((i) => ctx.newClip(i));
+
+    assert.equal(ctx.insertClipFromSelection(clips, null), 2);
+    assert.equal(clips[2].protection_source, clips[1].id);
+
+    assert.equal(ctx.insertClipFromSelection(clips, clips[0].id), 1);
+    assert.equal(clips[1].protection_source, clips[0].id);
+});

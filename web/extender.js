@@ -1352,17 +1352,16 @@ function insertClipFromSelection(clips, selectedClipId) {
     const clip = sourceIndex >= 0
         ? cloneClipSettings(list[sourceIndex], insertAt)
         : newClip(insertAt);
-    if (sourceIndex < 0) {
-        // Appended clips default to Clip 1 as their context-protection source.
-        clip.protection_source = String(list[0]?.id || "") || null;
-    }
+    // New and inserted clips start on the clip directly before them.
+    clip.protection_source = insertAt > 0
+        ? (String(list[insertAt - 1]?.id || "") || null)
+        : null;
     list.splice(insertAt, 0, clip);
     return insertAt;
 }
 
 function normalizeClipList(rawClips) {
     const clips = Array.isArray(rawClips) && rawClips.length ? rawClips : [newClip(0)];
-    const firstId = String(clips[0]?.id || "clip_1");
     return clips.map((c, i) => ({
         id: String(c?.id || `clip_${i + 1}`),
         name: String(c?.name || ""),
@@ -1385,29 +1384,46 @@ function normalizeClipList(rawClips) {
         // Clip 1 has no previous clip, so it can never receive Motion Context.
         // Missing values read as ON to keep pre-existing workflows unchanged.
         motion_context: i > 0 && c?.motion_context !== false,
-        // Clip 1 has no earlier source. Later clips default to the first clip,
-        // while an explicit null disables protection for that card.
+        // Clip 1 has no earlier source. Later clips default to the clip before
+        // them, while an explicit null disables protection for that card.
         protection_source: i === 0
             ? null
             : (Object.prototype.hasOwnProperty.call(c || {}, "protection_source")
                 && c.protection_source === null
                 ? null
-                : (String(c?.protection_source || "").trim() || firstId)),
+                : (String(c?.protection_source || "").trim()
+                    || String(clips[i - 1]?.id || `clip_${i}`))),
     }));
 }
 
-function protectionSourceOptions(clips, index) {
-    const options = [{ value: "", label: "None" }];
+function protectionPreviousId(clips, index) {
+    const list = Array.isArray(clips) ? clips : [];
     const current = Math.max(0, Number(index) || 0);
-    (Array.isArray(clips) ? clips : []).slice(0, current).forEach((clip, clipIndex) => {
-        const id = String(clip?.id || "");
-        if (!id) return;
-        options.push({
-            value: id,
-            label: String(clip?.name || `Clip ${clipIndex + 1}`),
-        });
-    });
-    return options;
+    if (current <= 0 || current > list.length) return null;
+    return String(list[current - 1]?.id || "") || null;
+}
+
+function protectionSourceNumber(clips, clip) {
+    const id = String(clip?.protection_source || "");
+    if (!id) return 0;
+    const index = (Array.isArray(clips) ? clips : []).findIndex(
+        (item) => String(item?.id || "") === id
+    );
+    return index >= 0 ? index + 1 : 0;
+}
+
+function protectionSourceId(clips, index, number) {
+    const list = Array.isArray(clips) ? clips : [];
+    const current = Math.max(0, Number(index) || 0);
+    const value = Math.trunc(Number(number) || 0);
+    // Context protection only references earlier clips.
+    if (value < 1 || value > current) return null;
+    return String(list[value - 1]?.id || "") || null;
+}
+
+function protectionUsesPrevious(clips, index, source) {
+    const previous = protectionPreviousId(clips, index);
+    return Boolean(previous && String(source || "") === previous);
 }
 
 function blankModeClips() {
@@ -6799,7 +6815,7 @@ function render(node, runtime) {
             insertButton.addEventListener("click", (e) => {
                 e.preventDefault();
                 const insertedClip = newClip(index + 1);
-                insertedClip.protection_source = String(state.clips[0]?.id || "") || null;
+                insertedClip.protection_source = String(state.clips[index]?.id || "") || null;
                 state.clips.splice(index + 1, 0, insertedClip);
                 // Only FL2VA has an explicit Previous dependency. Independent
                 // Ref2VA clips are stable-ID random-access and stay untouched.
@@ -7542,43 +7558,110 @@ function render(node, runtime) {
         });
 
         const globalProtectionOn = Boolean(getWidget(node, "context_protection")?.value);
-        const protectionSelect = document.createElement("select");
-        protectionSelect.title = "Earlier clip whose latents protect this clip from color drift";
-        protectionSelect.style.display = fl2vaMode ? "none" : "inline-block";
-        protectionSelect.style.height = "22px";
-        protectionSelect.style.maxWidth = "112px";
-        protectionSelect.style.padding = "0 3px";
-        protectionSelect.style.fontSize = "9px";
-        protectionSelect.style.background = "rgba(20,24,30,.92)";
-        for (const option of protectionSourceOptions(state.clips, index)) {
-            const element = document.createElement("option");
-            element.value = option.value;
-            element.textContent = option.label;
-            protectionSelect.appendChild(element);
-        }
-        protectionSelect.value = String(clip.protection_source || "");
-        protectionSelect.disabled = fl2vaMode
+        const protectionControlsDisabled = fl2vaMode
             || index === 0
             || !globalMotionOn
             || !clipMotionOn
             || !globalProtectionOn
             || Boolean(runtime.refBusy || runtime.projectOperationBusy || projectBusy(runtime));
-        protectionSelect.style.opacity = protectionSelect.disabled ? ".4" : ".95";
-        protectionSelect.addEventListener("change", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (protectionSelect.disabled) return;
-            const selected = String(protectionSelect.value || "");
-            clip.protection_source = selected || null;
+
+        // The previous clip is the default source. Unchecking the box exposes a
+        // numeric field so this clip can point at any earlier clip instead.
+        const protectionLabel = document.createElement("label");
+        protectionLabel.title = "Earlier clip whose latents protect this clip from color drift";
+        protectionLabel.style.display = fl2vaMode ? "none" : "inline-flex";
+        protectionLabel.style.alignItems = "center";
+        protectionLabel.style.gap = "4px";
+        protectionLabel.style.fontSize = "9px";
+        protectionLabel.style.opacity = protectionControlsDisabled ? ".4" : ".95";
+
+        const protectionPrevious = document.createElement("input");
+        protectionPrevious.type = "checkbox";
+        protectionPrevious.checked = protectionUsesPrevious(state.clips, index, clip.protection_source);
+        protectionPrevious.disabled = protectionControlsDisabled;
+        protectionPrevious.title = "Use the clip directly before this one";
+
+        const protectionNumber = document.createElement("input");
+        protectionNumber.type = "text";
+        protectionNumber.inputMode = "numeric";
+        protectionNumber.maxLength = 2;
+        protectionNumber.style.width = "34px";
+        protectionNumber.style.height = "22px";
+        protectionNumber.style.padding = "0 3px";
+        protectionNumber.style.fontSize = "9px";
+        protectionNumber.style.textAlign = "center";
+        protectionNumber.style.background = "rgba(20,24,30,.92)";
+        protectionNumber.style.color = "inherit";
+        protectionNumber.value = String(
+            protectionUsesPrevious(state.clips, index, clip.protection_source)
+                ? ""
+                : (protectionSourceNumber(state.clips, clip) || "")
+        );
+        protectionNumber.disabled = protectionControlsDisabled || protectionPrevious.checked;
+        protectionNumber.title = `Earlier clip to protect this clip (1-${Math.max(1, index)})`;
+
+        const commitProtectionSource = (source, label) => {
+            clip.protection_source = source;
             runtime.computedIndices?.delete(index);
             runtime.computedClipIds?.delete(String(clip.id || ""));
-            runtime.statusText = selected
-                ? `Clip ${index + 1} protection source: ${protectionSelect.selectedOptions?.[0]?.textContent || selected}`
+            runtime.statusText = source
+                ? `Clip ${index + 1} protection source: ${label}`
                 : `Clip ${index + 1} Context Protection disabled for this clip`;
             updateHidden(node, runtime);
             captureNativeWorkflowState(node, runtime);
             render(node, runtime);
+        };
+
+        protectionPrevious.addEventListener("change", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (protectionControlsDisabled) return;
+            if (protectionPrevious.checked) {
+                commitProtectionSource(
+                    protectionPreviousId(state.clips, index),
+                    `Previous (Clip ${index})`
+                );
+                return;
+            }
+            protectionNumber.value = "";
+            protectionNumber.disabled = false;
+            protectionNumber.focus();
+            protectionNumber.select?.();
         });
+
+        protectionNumber.addEventListener("keydown", (event) => {
+            event.stopPropagation();
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            protectionNumber.blur();
+        });
+        protectionNumber.addEventListener("blur", () => {
+            if (protectionControlsDisabled || protectionPrevious.checked) return;
+            const raw = String(protectionNumber.value || "").trim();
+            if (!raw) {
+                commitProtectionSource(null, "");
+                return;
+            }
+            const source = protectionSourceId(state.clips, index, raw);
+            if (!source) {
+                protectionNumber.value = String(
+                    protectionSourceNumber(state.clips, clip) || ""
+                );
+                runtime.statusText = `Enter a clip number between 1 and ${Math.max(1, index)}.`;
+                return;
+            }
+            commitProtectionSource(
+                source,
+                `Clip ${protectionSourceNumber(state.clips, { protection_source: source })}`
+            );
+        });
+
+        protectionLabel.append(
+            document.createTextNode("Clip:"),
+            protectionPrevious,
+            document.createTextNode("Previous"),
+            protectionNumber
+        );
 
         const infoWrap = document.createElement("div");
         infoWrap.style.display = "flex";
@@ -7613,7 +7696,7 @@ function render(node, runtime) {
         info.style.opacity = ".65";
         infoWrap.appendChild(info);
 
-        foot.append(validateLabel, motionButton, protectionSelect, infoWrap);
+        foot.append(validateLabel, motionButton, protectionLabel, infoWrap);
         card.appendChild(foot);
         // Clicking the card body selects it; controls keep their own behavior.
         card.addEventListener("click", (event) => {
