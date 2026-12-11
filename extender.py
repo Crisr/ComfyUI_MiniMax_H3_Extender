@@ -130,7 +130,7 @@ from .ref2va_independent import (
     run as _run_ref2va_independent,
 )
 
-BUILD = "minimax-h3-extender-v3.1.3"
+BUILD = "minimax-h3-extender-v3.2.4"
 _LOG = logging.getLogger(__name__)
 FPS = 24
 AUDIO_LATENT_FPS = 40
@@ -2871,6 +2871,7 @@ def _refine_ref2va_sample(
     external_sigmas, motion=None, previous_refined_proxy=None,
     context_length="22", audio_context_length=0,
     protection_source_latent=None, protection_settings=None,
+    protection_anchor_latent=None,
     protection_source_id=None, protection_source_index=None,
     refine_upscaler="learned", steppe_settings=None,
     opsd=None, opsd_bundle=None,
@@ -2939,6 +2940,12 @@ def _refine_ref2va_sample(
         source_video = _streams_from_latent(
             refined_source, "protection source"
         )[0]
+        anchor_video = None
+        if protection_anchor_latent is not None:
+            anchor_video = _streams_from_latent(
+                _resize_context_latent_spatial(protection_anchor_latent, out_w, out_h),
+                "drift anchor",
+            )[0]
         masked, refine_trim = motion.apply_masked(
             up_latent,
             previous_refined_proxy,
@@ -2961,9 +2968,12 @@ def _refine_ref2va_sample(
             refine_scale,
             clamp_late_step=True,
             clip_index=clip_index,
+            anchor_video=anchor_video,
         )
         clip_model = install_protection_wrapper(clip_model, protection_plan)
         del refined_source
+        if anchor_video is not None:
+            del anchor_video
     elif motion is not None and previous_refined_proxy is not None:
         refine_positive, refine_trim, _, _, _ = motion.apply(
             refine_positive, up_latent, previous_refined_proxy,
@@ -6936,7 +6946,7 @@ class MiniMaxH3Extender:
 
             # Per-clip latent context protection. It is deliberately inert for
             # Clip 0, Motion Context OFF, and a card whose source is null.
-            protection_source = cfg.get("protection_source")
+            protection_source = str(cfg.get("protection_source") or "").strip() or None
             protection_active = bool(
                 protection_settings.enabled
                 and clip_motion
@@ -6954,6 +6964,11 @@ class MiniMaxH3Extender:
                     str(context_length),
                     int(audio_context_length),
                     refine_scale,
+                    anchor=(
+                        "clip_1"
+                        if int(source_index) == i - 1 and i >= 2
+                        else None
+                    ),
                 )
                 validate_late_step(protection_settings, protection_sigmas)
                 if refine_enabled and not late_step_fits(
@@ -7351,6 +7366,7 @@ class MiniMaxH3Extender:
             first_visible_offset = 0
             protection_plan = None
             protection_source_latent = None
+            protection_anchor_latent = None
             base_sample_model = clip_model
             if i > 0:
                 if clip_motion:
@@ -7370,6 +7386,15 @@ class MiniMaxH3Extender:
                     else:
                         base_context_proxy = previous_proxy
                     if protection_active:
+                        # A forward chain's source IS the previous clip, whose
+                        # first frame already sits in the held head, so its
+                        # keystone anchors nothing. Point the keystone at clip 1
+                        # instead: that frame is what stops colour and detail
+                        # drift from stacking clip after clip.
+                        if int(source_index) == i - 1 and i >= 2:
+                            protection_anchor_latent = latent_at(
+                                data_path, current_manifest, 0
+                            )
                         source_latent = latent_at(
                             data_path, current_manifest, source_index
                         )
@@ -7382,6 +7407,20 @@ class MiniMaxH3Extender:
                         source_video = _streams_from_latent(
                             base_source, "protection source"
                         )[0]
+                        anchor_video = None
+                        if protection_anchor_latent is not None:
+                            anchor_base = (
+                                _resize_context_latent_spatial(
+                                    protection_anchor_latent,
+                                    resolved_width,
+                                    resolved_height,
+                                )
+                                if refine_enabled
+                                else protection_anchor_latent
+                            )
+                            anchor_video = _streams_from_latent(
+                                anchor_base, "drift anchor"
+                            )[0]
                         masked, trim_frames = motion.apply_masked(
                             latent,
                             base_context_proxy,
@@ -7403,11 +7442,14 @@ class MiniMaxH3Extender:
                             int(audio_context_length),
                             refine_scale,
                             clip_index=i,
+                            anchor_video=anchor_video,
                         )
                         # source_video is backed by an open mmap of the cache data
                         # file. Keeping it alive makes the join's f.truncate() fail
                         # with PermissionError on Windows. The plan holds clones.
                         del source_video
+                        if anchor_video is not None:
+                            del anchor_video
                         base_sample_model = install_protection_wrapper(
                             clip_model, protection_plan
                         )
@@ -7509,6 +7551,9 @@ class MiniMaxH3Extender:
                     context_length=context_length, audio_context_length=audio_context_length,
                     protection_source_latent=(
                         protection_source_latent if protection_active else None
+                    ),
+                    protection_anchor_latent=(
+                        protection_anchor_latent if protection_active else None
                     ),
                     protection_settings=(
                         protection_settings if protection_active else None

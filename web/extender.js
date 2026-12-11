@@ -1352,10 +1352,19 @@ function insertClipFromSelection(clips, selectedClipId) {
     const clip = sourceIndex >= 0
         ? cloneClipSettings(list[sourceIndex], insertAt)
         : newClip(insertAt);
-    // New and inserted clips start on the clip directly before them.
-    clip.protection_source = insertAt > 0
-        ? (String(list[insertAt - 1]?.id || "") || null)
-        : null;
+    // A pasted clip keeps the Context Protection source it already carries, as
+    // long as that source still names an earlier clip in the spliced list. Only
+    // a missing, stale or out-of-order source falls back to Clip 1, the chain's
+    // drift anchor.
+    const pastedSource = String(clip.protection_source || "").trim();
+    const pastedSourceIndex = pastedSource
+        ? list.findIndex((item) => String(item?.id || "") === pastedSource)
+        : -1;
+    if (insertAt > 0 && (pastedSourceIndex < 0 || pastedSourceIndex >= insertAt)) {
+        clip.protection_source = String(list[0]?.id || "") || null;
+    } else if (insertAt <= 0) {
+        clip.protection_source = null;
+    }
     list.splice(insertAt, 0, clip);
     return insertAt;
 }
@@ -1384,15 +1393,17 @@ function normalizeClipList(rawClips) {
         // Clip 1 has no previous clip, so it can never receive Motion Context.
         // Missing values read as ON to keep pre-existing workflows unchanged.
         motion_context: i > 0 && c?.motion_context !== false,
-        // Clip 1 has no earlier source. Later clips default to the clip before
-        // them, while an explicit null disables protection for that card.
+        // Clip 1 has no earlier source. Later clips default to CLIP 1, not to
+        // the clip before them: a previous-clip source already sits in the held
+        // context, so its keystone anchors nothing and colour/detail drift
+        // stacks clip after clip. An explicit null disables protection.
         protection_source: i === 0
             ? null
             : (Object.prototype.hasOwnProperty.call(c || {}, "protection_source")
                 && c.protection_source === null
                 ? null
                 : (String(c?.protection_source || "").trim()
-                    || String(clips[i - 1]?.id || `clip_${i}`))),
+                    || String(clips[0]?.id || "clip_1"))),
     }));
 }
 
@@ -6815,7 +6826,7 @@ function render(node, runtime) {
             insertButton.addEventListener("click", (e) => {
                 e.preventDefault();
                 const insertedClip = newClip(index + 1);
-                insertedClip.protection_source = String(state.clips[index]?.id || "") || null;
+                insertedClip.protection_source = String(state.clips[0]?.id || "") || null;
                 state.clips.splice(index + 1, 0, insertedClip);
                 // Only FL2VA has an explicit Previous dependency. Independent
                 // Ref2VA clips are stable-ID random-access and stay untouched.
@@ -7662,6 +7673,24 @@ function render(node, runtime) {
             document.createTextNode("Previous"),
             protectionNumber
         );
+
+        if (index >= 2 && protectionUsesPrevious(state.clips, index, clip.protection_source)) {
+            const anchorNote = document.createElement("span");
+            anchorNote.textContent = "\u2192 Clip 1 anchor";
+            anchorNote.title = "The source is the previous clip, which is already held context, so the keystone uses Clip 1's first frame.";
+            anchorNote.style.fontSize = "9px";
+            anchorNote.style.color = "#5fd0a8";
+            anchorNote.style.marginLeft = "4px";
+            protectionLabel.append(anchorNote);
+        } else if (index >= 2 && !String(clip.protection_source || "").trim()) {
+            const driftWarning = document.createElement("span");
+            driftWarning.textContent = "\u26a0 no drift anchor";
+            driftWarning.title = "This clip has no Context Protection source, so nothing anchors its colour to the chain.";
+            driftWarning.style.fontSize = "9px";
+            driftWarning.style.color = "#ffb454";
+            driftWarning.style.marginLeft = "4px";
+            protectionLabel.append(driftWarning);
+        }
 
         const infoWrap = document.createElement("div");
         infoWrap.style.display = "flex";

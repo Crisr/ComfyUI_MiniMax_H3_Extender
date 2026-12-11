@@ -189,6 +189,27 @@ class ProtectionPlanTests(unittest.TestCase):
         self.assertFalse(late_step_fits(settings, torch.tensor([1.0, 0.0])))
         self.assertFalse(late_step_fits(settings, None))
 
+    def test_previous_clip_source_anchors_the_keystone_to_clip_1(self):
+        # The source's own first frame is already held context, so the caller
+        # passes clip 1 as the drift anchor. Slot 0 must hold clip 1's frame.
+        settings = ProtectionSettings(True, True, False, 1, 0.5, True)
+        anchor = torch.full((1, 2, 9, 4, 4), 7.0)
+        plan = make_protection_plan(
+            self._fake_masked(), torch.zeros(1, 2, 25, 4, 4), "clip_2", 1, settings,
+            torch.tensor([1.0, 0.5, 0.0]), "22", 0, clip_index=2, anchor_video=anchor,
+        )
+        self.assertIsNotNone(plan.keystone)
+        self.assertTrue(torch.equal(plan.keystone, anchor[:, :, :1]))
+
+    def test_drift_anchor_rejects_a_resolution_mismatch(self):
+        settings = ProtectionSettings(True, True, False, 1, 0.5, True)
+        with self.assertRaises(ValueError):
+            make_protection_plan(
+                self._fake_masked(), torch.zeros(1, 2, 25, 4, 4), "clip_2", 1, settings,
+                torch.tensor([1.0, 0.5, 0.0]), "22", 0, clip_index=2,
+                anchor_video=torch.zeros(1, 2, 9, 8, 8),
+            )
+
     def test_plan_skips_capstone_for_short_source(self):
         settings = ProtectionSettings(True, True, True, 1, 0.5, True)
         plan = make_protection_plan(

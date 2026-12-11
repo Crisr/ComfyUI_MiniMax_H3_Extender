@@ -333,22 +333,43 @@ test("protection source helpers map clip numbers to earlier ids", () => {
     assert.equal(ctx.protectionSourceId(clips, 0, 1), null);
 });
 
-test("new clips default their protection source to the previous clip", () => {
+test("new clips default their protection source to clip 1", () => {
     const ctx = contextFor();
     const clips = ctx.normalizeClipList([{ prompt: "a" }, { prompt: "b" }, { prompt: "c" }]);
 
     assert.equal(clips[0].protection_source, null);
     assert.equal(clips[1].protection_source, clips[0].id);
-    assert.equal(clips[2].protection_source, clips[1].id);
+    assert.equal(clips[2].protection_source, clips[0].id);
 });
 
-test("inserting a clip points the new clip at the previous clip", () => {
+test("inserting a clip points the new clip at clip 1", () => {
     const ctx = contextFor();
     const clips = [0, 2].map((i) => ctx.newClip(i));
 
     assert.equal(ctx.insertClipFromSelection(clips, null), 2);
-    assert.equal(clips[2].protection_source, clips[1].id);
+    assert.equal(clips[2].protection_source, clips[0].id);
 
     assert.equal(ctx.insertClipFromSelection(clips, clips[0].id), 1);
     assert.equal(clips[1].protection_source, clips[0].id);
+});
+
+test("a pasted clip keeps the protection source it carries", () => {
+    const ctx = contextFor();
+    const clips = [0, 1, 2, 3].map((i) => ctx.newClip(i));
+    clips[3].protection_source = clips[1].id; // clip 4 protects from clip 2
+
+    // Paste clip 4 at the end: clip 2 is still an earlier clip, so it stays.
+    assert.equal(ctx.insertClipFromSelection(clips, clips[3].id), 4);
+    assert.equal(clips[4].protection_source, clips[1].id);
+    assert.equal(ctx.protectionSourceNumber(clips, clips[4]), 2);
+});
+
+test("a pasted clip with a stale source falls back to clip 1", () => {
+    const ctx = contextFor();
+    const clips = [0, 1, 2, 3].map((i) => ctx.newClip(i));
+    clips[3].protection_source = clips[2].id;
+
+    // Paste clip 4 after clip 2: its source would land after the paste point.
+    assert.equal(ctx.insertClipFromSelection(clips, clips[1].id), 2);
+    assert.equal(clips[2].protection_source, clips[0].id);
 });

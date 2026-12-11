@@ -32,6 +32,41 @@ OPSD prunes reference tokens with the CodecOPSD adapter before sampling, so refe
 
 ---
 
+### 🚀 New: v3.2.1 — a drift anchor that survives a forward chain
+
+Context Protection only stopped colour drift while its keystone pointed at
+**Clip 1**. The default source is Clip 1 again for clip 2 and later, and every
+new or inserted clip starts on Clip 1.
+
+When a card deliberately picks **Previous**, that clip's first frame is already
+in the held head, so it anchors nothing. The keystone now uses **Clip 1's** first
+latent instead, and the panel shows `⚠ no drift anchor` when a card has no
+anchor at all. The protection signature records the anchor, so caches written
+before this change re-render once.
+
+Final Decode also matches the seam's **colour**, not only its brightness. The
+old pass compared luma only, so a 4 % red/blue split passed it untouched and the
+cut stayed visible. A luma-normalised per-channel gain (limit 6 %, strength
+0.85) now removes it. Clip caches stay valid: only Final Decode needs to rerun.
+
+### 🛠️ New: v3.2.4 — Context Protection keeps the packed layout in step
+
+Pointing a clip at an earlier source keeps the **capstone**, so the clip that
+reaches the model is longer. That changed the packed layout's signature, the
+model rebuilt a full layout from every keyframe and reference, and a compacting
+patch such as CodecOPSD had already shortened those rows. Sampling then died with
+`shape mismatch ... cannot be broadcast` (`reference tokens 2688 -> 1023`).
+
+Context Protection now grows the layout by exactly the capstone's rows before the
+step, so the signature stays valid and the compaction is preserved. It also
+rebuilds the layout and condition lists from one source when no compacting patch
+is active, pads a keyframe latent that is off the 2×2 grid, corrects reference
+metadata from the tensor, and never touches a layout another patch compacted. A
+keyframe larger than the target raises a clear error. An empty protection source
+is treated as "off".
+
+---
+
 ### 🚀 New: v3.2.0 — Context protection upgrades
 
 Context protection gained three opt-in options, taken from a study of the
@@ -478,7 +513,7 @@ The feature is off by default. Enable `context_protection`, then choose an earli
 
 The six controls map to these operations:
 
-1. `protection_keystone` copies the source clip's first video latent into the oldest held slot.
+1. `protection_keystone` copies the source clip's first video latent into the oldest held slot. When the source is the previous clip, that frame is already held, so the keystone uses **clip 1's** first latent instead.
 2. `protection_capstone` adds the source clip's end-aligned latent block during late sampling.
 3. `protection_late_step` sets the zero-based sampler step for Late Lock and Capstone.
 4. `protection_noise_strength` sets the maximum Context Noise mask weight.

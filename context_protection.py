@@ -305,6 +305,7 @@ def make_protection_plan(
     refine_scale=1.0,
     clamp_late_step=False,
     clip_index=None,
+    anchor_video=None,
 ) -> ProtectionPlan:
     # The base pass owns the hard error: a step the user configured must exist
     # there. The refine pass often runs fewer steps, so it clamps instead and
@@ -328,7 +329,20 @@ def make_protection_plan(
     video_mask = masked.video_mask.clone()
     keystone = None
     if settings.keystone:
-        keystone = source_video[:, :, :1].clone()
+        # A forward chain's source IS the previous clip, so its first frame is
+        # already held context and anchors nothing. The caller then passes the
+        # chain's first clip as anchor_video: that frame is what stops colour
+        # and detail drift from stacking clip after clip.
+        keystone_source = source_video
+        if anchor_video is not None:
+            if not torch.is_tensor(anchor_video) or anchor_video.ndim != 5:
+                raise ValueError("Context protection: drift anchor must be a 5D video latent.")
+            if int(anchor_video.shape[2]) < 1:
+                raise ValueError("Context protection: drift anchor is empty.")
+            if anchor_video.shape[:2] != masked.video.shape[:2] or anchor_video.shape[3:] != masked.video.shape[3:]:
+                raise ValueError("Context protection: drift anchor geometry differs.")
+            keystone_source = anchor_video
+        keystone = keystone_source[:, :, :1].clone()
         sampling_video[:, :, :1] = keystone.to(device=sampling_video.device, dtype=sampling_video.dtype)
     # Slot 0 is owned by Keystone / Late Lock: locked unless Late Lock opens it.
     video_mask[:, :, 0] = 0.0
@@ -372,6 +386,7 @@ def make_protection_plan(
     signature = protection_signature(
         source_clip_id, effective_settings, sigmas, context_length,
         audio_context_length, refine_scale,
+        anchor=("clip_1" if anchor_video is not None else None),
     )
     return ProtectionPlan(
         masked=updated,
@@ -518,6 +533,180 @@ def _ethanfel_step_mask(plan, held, step, sigmas, like):
     )
 
 
+def _cond_latent_lists(keyframes, refs):
+    """Layout-order condition latents: keyframe rows first, then references."""
+    return (
+        [kf["latent"] for kf in keyframes if kf.get("latent") is not None]
+        + [ref["latent"] for ref in refs if ref.get("latent") is not None],
+        [kf["audio_latent"] for kf in keyframes if kf.get("audio_latent") is not None]
+        + [ref["audio_latent"] for ref in refs if ref.get("audio_latent") is not None],
+    )
+
+
+def _payload_dict(minimax_payload):
+    """The packed payload, whether the caller passed the wrapper or a plain dict.
+
+    CodecOPSD and other packing patches hand a plain dict down to the next
+    wrapper; the stock model hands a MiniMaxH3Payload with `.cond`.
+    """
+    if isinstance(minimax_payload, dict):
+        return minimax_payload
+    return getattr(minimax_payload, "cond", None)
+
+
+def _extend_layout_for_capstone(payload, capstone_steps):
+    """Grow the packed layout by the capstone's video rows.
+
+    The capstone makes the sampled clip longer, which used to invalidate the
+    layout signature. The model then rebuilt a full layout from the keyframes
+    and references while a compacting patch (CodecOPSD) had already shortened
+    those rows, so the two disagreed and sampling died. Extending the layout
+    keeps every signature and row count in step.
+    """
+    layout = payload.get("layout")
+    if layout is None or capstone_steps <= 0:
+        return
+    import copy as _copy
+
+    import comfy.ldm.minimax.model as mm
+
+    segments = list(layout.segments)
+    start, stop, kind = segments[-1]
+    if kind != "video" or stop <= start:
+        return
+    latent_t, lat_h, lat_w = (int(v) for v in layout.signature[1:4])
+    if latent_t <= 0:
+        return
+    frame_rows = (stop - start) // latent_t
+    if frame_rows != (lat_h // 2) * (lat_w // 2):
+        return  # not the layout shape this helper knows how to grow
+
+    frame, _ = mm._frame_grid(lat_h, lat_w)
+    cursor = float(layout.position_ids[start, 0]) + sum(mm._video_t_spans(latent_t))
+    rows = int(capstone_steps) * frame_rows
+
+    grown = _copy.copy(layout)
+    grown.position_ids = torch.cat(
+        (layout.position_ids, mm._video_grid(int(capstone_steps), frame, cursor))
+    )
+    grown.img_update = torch.cat(
+        (layout.img_update, torch.ones(rows, dtype=layout.img_update.dtype))
+    )
+    grown.img_pos = torch.cat(
+        (layout.img_pos, torch.arange(stop, stop + rows, dtype=layout.img_pos.dtype))
+    )
+    segments[-1] = (start, stop + rows, "video")
+    grown.segments = segments
+    grown.seq_len = int(layout.seq_len) + rows
+    grown.signature = (
+        layout.signature[0],
+        latent_t + int(capstone_steps),
+        lat_h,
+        lat_w,
+        layout.signature[4],
+    )
+    payload["layout"] = grown
+
+
+def _resync_packed_payload(minimax_payload, video, audio, context):
+    """Make the packed layout agree with the latents that will be embedded.
+
+    The layout reserves keyframe rows on the TARGET 2x2 patch grid and
+    reference rows from their recorded latent_t/h/w, while the rows themselves
+    are patchified from the tensors. When the target length changes (a kept
+    capstone), or a reference carries stale metadata, or a keyframe latent sits
+    on a different grid, the two disagree and the model raises
+    "shape mismatch ... cannot be broadcast". Rebuilding both from one source
+    makes that impossible.
+    """
+    payload = _payload_dict(minimax_payload)
+    if not isinstance(payload, dict):
+        return
+    if payload.get("codecopsd_cond_indices") is not None:
+        # A compacting patch already shortened the layout and the condition
+        # rows together. Rebuilding either here would undo that and bring the
+        # row mismatch straight back.
+        return
+
+    import comfy.ldm.minimax.model as mm
+
+    keyframes = list(payload.get("keyframes") or [])
+    refs = list(payload.get("refs") or [])
+
+    lat_h = int(video.shape[3])
+    lat_w = int(video.shape[4])
+    lat_h += lat_h % 2
+    lat_w += lat_w % 2
+
+    changed = False
+    for ref in refs:
+        latent = ref.get("latent")
+        if not (torch.is_tensor(latent) and latent.ndim == 5):
+            continue
+        actual = {
+            "latent_t": int(latent.shape[2]),
+            "latent_h": int(latent.shape[3]),
+            "latent_w": int(latent.shape[4]),
+        }
+        for key, value in actual.items():
+            if int(ref.get(key, value)) != value:
+                ref[key] = value
+                changed = True
+
+    for index, keyframe in enumerate(keyframes):
+        latent = keyframe.get("latent")
+        if not (torch.is_tensor(latent) and latent.ndim == 5):
+            continue
+        pad_h = lat_h - int(latent.shape[3])
+        pad_w = lat_w - int(latent.shape[4])
+        if pad_h < 0 or pad_w < 0:
+            raise ValueError(
+                "Context Protection: keyframe latent is larger than the target "
+                f"patch grid ({int(latent.shape[4])}x{int(latent.shape[3])} vs "
+                f"{lat_w}x{lat_h}). Re-render the source clip at this geometry."
+            )
+        if pad_h or pad_w:
+            keyframe["latent"] = torch.nn.functional.pad(
+                latent, (0, pad_w, 0, pad_h)
+            )
+            _LOG.info(
+                "H3 Context Protection: padded keyframe %d from %dx%d to %dx%d "
+                "latent pixels.",
+                index,
+                int(latent.shape[4]),
+                int(latent.shape[3]),
+                lat_w,
+                lat_h,
+            )
+            changed = True
+
+    video_latents, audio_latents = _cond_latent_lists(keyframes, refs)
+    if changed or payload.get("cond_video_latents") is None:
+        payload["cond_video_latents"] = video_latents
+        payload["cond_audio_latents"] = audio_latents
+
+    text_len = int(context[0].shape[1])
+    audio_t = int(audio.shape[-1]) if torch.is_tensor(audio) else 0
+    signature = (text_len, int(video.shape[2]), lat_h, lat_w, audio_t)
+    layout = payload.get("layout")
+    if layout is None or tuple(layout.signature) != signature:
+        payload["layout"] = mm.PackedLayout(
+            text_len,
+            int(video.shape[2]),
+            lat_h,
+            lat_w,
+            audio_t,
+            keyframes=keyframes,
+            refs=refs,
+        )
+        _LOG.info(
+            "H3 Context Protection: rebuilt the packed layout for %d video "
+            "latents (%d condition latents).",
+            int(video.shape[2]),
+            len(video_latents),
+        )
+
+
 def make_protection_wrapper(plan: ProtectionPlan):
     def wrapper(
         executor,
@@ -568,7 +757,22 @@ def make_protection_wrapper(plan: ProtectionPlan):
             )
         active_audio_mask = audio_denoise_mask
 
+        def _sync(payload_video):
+            model_video, model_audio = _stream_pair(payload_video)
+            try:
+                _resync_packed_payload(
+                    minimax_payload, model_video, model_audio, context
+                )
+            except Exception as exc:  # never lose a render to bookkeeping
+                _LOG.warning(
+                    "H3 Context Protection: could not resync the packed "
+                    "payload: %s",
+                    exc,
+                )
+            del model_video, model_audio
+
         if step < int(plan.late_step):
+            _sync(x)
             return executor(
                 x, timestep, context, transformer_options,
                 minimax_payload=minimax_payload,
@@ -588,7 +792,18 @@ def make_protection_wrapper(plan: ProtectionPlan):
             )
             active_video_mask = torch.cat((active_video_mask, mask_tail), dim=2)
             model_x = _replace_video(x, model_video)
+            payload = _payload_dict(minimax_payload)
+            if isinstance(payload, dict):
+                try:
+                    _extend_layout_for_capstone(payload, int(capstone.shape[2]))
+                except Exception as exc:  # never lose a render to bookkeeping
+                    _LOG.warning(
+                        "H3 Context Protection: could not grow the packed "
+                        "layout for the capstone: %s",
+                        exc,
+                    )
 
+        _sync(model_x)
         out = executor(
             model_x, timestep, context, transformer_options,
             minimax_payload=minimax_payload,
@@ -713,6 +928,7 @@ def protection_signature(
     context_length,
     audio_context_length,
     refine_scale=1.0,
+    anchor=None,
 ) -> str:
     """Return a stable cache key for every effective protection input."""
     source = "" if source_clip_id is None else str(source_clip_id).strip()
@@ -739,6 +955,9 @@ def protection_signature(
         "context_length": str(context_length),
         "audio_context_length": int(audio_context_length),
         "refine_scale": float(refine_scale),
+        # Which clip supplies the drift keystone. A forward chain re-anchors to
+        # clip 1, so caches written before that anchor must not be reused.
+        "anchor": "" if anchor is None else str(anchor),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]

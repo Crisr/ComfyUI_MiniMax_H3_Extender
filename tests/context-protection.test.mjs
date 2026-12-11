@@ -31,16 +31,18 @@ test("new clips start with no explicit protection source", () => {
     assert.equal(vm.runInContext("newClip(1).protection_source", context), null);
 });
 
-test("normalization defaults a missing source to the previous clip", () => {
+test("normalization defaults a missing source to clip 1", () => {
     const context = makeContext();
     const clips = vm.runInContext(`normalizeClipList([
         { id: "a" },
         { id: "b" },
-        { id: "c", protection_source: null },
+        { id: "c" },
+        { id: "d", protection_source: null },
     ])`, context);
     assert.equal(clips[0].protection_source, null);
     assert.equal(clips[1].protection_source, "a");
-    assert.equal(clips[2].protection_source, null);
+    assert.equal(clips[2].protection_source, "a");
+    assert.equal(clips[3].protection_source, null);
 });
 
 test("protection source numbers map to earlier clips only", () => {
