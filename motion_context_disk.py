@@ -62,7 +62,7 @@ from .motion_context_ram import (
     _streams_from_latent,
 )
 
-BUILD = "motion-context-disk-v3.0.12"
+BUILD = "motion-context-disk-v3.0.14"
 PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
 CACHE_VERSION = 12
 PREVIEW_ROTATION_SLOTS = 3
@@ -1414,6 +1414,46 @@ def _decode_pair_video(vae, chain, meta):
     return decoded, previous_raw, current_raw, int(shift)
 
 
+def _seam_mean_rgb(window):
+    """Mean R, G, B of a small frame window, as float32."""
+    return window[..., :3].float().reshape(-1, 3).mean(0)
+
+
+def _seam_chroma_gains(ref_rgb, src_rgb, limit=0.06, tolerance=0.01):
+    """Per-channel gain that removes a hue or colour-temperature seam jump.
+
+    The luma pass below cannot see this: a 4 % red/blue split barely moves the
+    mean luma, so a visible colour seam used to pass its early return. The gain
+    is normalised to keep luma, so it cannot fight the luma correction.
+    """
+    if ref_rgb is None or src_rgb is None:
+        return None
+    if float((ref_rgb - src_rgb).abs().max()) < float(tolerance):
+        return None
+    gains = ref_rgb / src_rgb.clamp_min(0.02)
+    gains = gains.clamp(1.0 - limit, 1.0 + limit)
+    luma = float(0.299 * gains[0] + 0.587 * gains[1] + 0.114 * gains[2])
+    if luma > 1e-6:
+        gains = (gains / luma).clamp(1.0 - limit, 1.0 + limit)
+    return gains
+
+
+def _apply_seam_chroma(current_raw, gains, chunk_frames=8, strength=0.85):
+    """Apply a seam chroma gain to the whole clip, in bounded chunks."""
+    if gains is None or current_raw is None:
+        return current_raw
+    g = (1.0 + (gains - 1.0) * float(strength)).to(
+        device=current_raw.device, dtype=torch.float32
+    )
+    step = max(1, int(chunk_frames))
+    for start in range(0, int(current_raw.shape[0]), step):
+        segment = current_raw[start:start + step]
+        rgb = segment[..., :3].float()
+        segment[..., :3] = (rgb * g).clamp(0.0, 1.0).to(segment.dtype)
+        del segment, rgb
+    return current_raw
+
+
 def _correct_current_segment(previous_raw, current_raw, chunk_frames=8):
     """Memory-bounded disk Final Decode seam correction.
 
@@ -1436,9 +1476,14 @@ def _correct_current_segment(previous_raw, current_raw, chunk_frames=8):
 
     ref_mean, ref_std, ref_med = _luma_stats(ref)
     src_mean, src_std, src_med = _luma_stats(src)
+    chroma_gains = _seam_chroma_gains(_seam_mean_rgb(ref), _seam_mean_rgb(src))
 
     if abs(ref_mean - src_mean) < 0.008 and abs(ref_med - src_med) < 0.012:
-        return current_raw
+        if chroma_gains is None:
+            return current_raw
+        # Hue-only mismatch: fix the colour temperature without starting the
+        # luma ramp, which would brighten the clip for no reason.
+        return _apply_seam_chroma(current_raw, chroma_gains, chunk_frames)
 
     eps = 1e-4
     src_med_c = min(max(src_med, 0.05), 0.95)
@@ -1468,6 +1513,11 @@ def _correct_current_segment(previous_raw, current_raw, chunk_frames=8):
     seam_full_mean = gamma_mean * gain_full
     mean_offset = ref_mean - seam_full_mean
     step = max(1, int(chunk_frames))
+    chroma_dev = None
+    if chroma_gains is not None:
+        chroma_dev = (1.0 + (chroma_gains - 1.0) * 0.85).to(
+            device=current_raw.device, dtype=torch.float32
+        )
 
     # Global correction, in place, with bounded temporary tensors.
     for start in range(0, current_n, step):
@@ -1480,10 +1530,11 @@ def _correct_current_segment(previous_raw, current_raw, chunk_frames=8):
         y_full = y_full * gain_full
         y_full = (y_full + mean_offset).clamp(0.0, 1.0)
         delta = (y_full - y) * global_strength
-        segment[..., :3] = (
-            rgb + delta.unsqueeze(-1)
-        ).clamp(0.0, 1.0).to(segment.dtype)
-        del segment, rgb, y, y_full, delta
+        corrected = rgb + delta.unsqueeze(-1)
+        if chroma_dev is not None:
+            corrected = corrected * chroma_dev
+        segment[..., :3] = corrected.clamp(0.0, 1.0).to(segment.dtype)
+        del segment, rgb, y, y_full, delta, corrected
 
     # Same local first-three-frame stabilization as the legacy helper.
     local_count = min(3, current_n)
