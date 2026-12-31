@@ -14,6 +14,21 @@ Apart from possible bug fixes or compatibility corrections, I do not currently p
 
 ---
 
+### New: CLIP conditioning disk cache
+
+The Extender can cache MiniMax H3 CLIP conditioning on disk for the CLIP input wired to the Extender. A cache hit returns the stored conditioning without running the CLIP encode call.
+
+- The Extender uses the CLIP input connected to its `clip` socket. Use the **Enable CLIP cache** checkbox below the toolbar to turn the cache on or off. It is off by default, and old workflows restore it as off.
+- A cache hit skips the CLIP encode call for the incoming text encoder.
+- Cache keys include the prompt, encoder-visible reference and keyframe inputs, prompt embeddings, the incoming encoder file identity, and ComfyUI encoder code.
+- Seed, sampler, steps, LoRA, guides, and raw audio waveform do not invalidate the CLIP cache.
+- Changing the incoming text encoder invalidates generated clip caches. The toggle is disabled while RENDER is OPSD, and OPSD Ref2VA bypasses the CLIP cache.
+- Manifests from earlier builds migrate by their recorded encoder fields. A matching encoder keeps the generated chain. The chain resets only when the encoder really changes.
+- The cache cannot identify a custom or patched CLIP input. It stays off for that run and logs a warning.
+- Cache files are stored in `cache/clip_cache`. The cache engine is vendored under `clip_cache/` with its MIT license; the original CLIP-Cached node pack is not required.
+
+---
+
 ### 🚀 New: CodecOPSD render path (optional)
 
 Ref2VA can now render through **CodecOPSD** instead of the standard sampling path.
@@ -25,8 +40,9 @@ A new **RENDER** button sits to the right of **MODE** in the Extender toolbar. I
 
 OPSD prunes reference tokens with the CodecOPSD adapter before sampling, so reference-heavy clips cost less. It keeps the Extender's own references, prompts, Motion Context, refine, preview, and cache handling.
 
-- OPSD clips use a separate cache chain. Switching back to NORMAL returns the normal clips. Clips from one path are never reused by the other.
-- Switching the render path clears clip validation, because the output changes.
+- OPSD clips use a separate cache chain. Both chains stay on disk. Switching back to NORMAL restores the normal chain if one exists. Clips from one path are never reused by the other.
+- Switching the render path clears validation in memory, because the output changes. The target chain restores its own validation state.
+- OPSD bypasses the CLIP conditioning cache. The **Enable CLIP cache** checkbox is disabled while RENDER is OPSD.
 - The adapter settings are fixed: `codecopsd_minimax_h3_ref2va.safetensors`, strength `1.0`, video drop `0.70`, Qwen prune on, image prune on.
 - If the adapter file or the CodecOPSD node pack is missing, the run stops before sampling with a message that names the expected file.
 
@@ -759,6 +775,8 @@ Ref2VA can render through CodecOPSD. This path is optional. NORMAL stays the def
 2. Put `codecopsd_minimax_h3_ref2va.safetensors` in `ComfyUI/models/loras/h3/`, or in the `h3` folder of your configured LoRA path.
 3. Restart ComfyUI.
 4. In the Extender, select REF2VA, then click **RENDER: NORMAL** to switch to **RENDER: OPSD**.
+
+OPSD keeps its own clip cache chain beside the normal chain. Switching back to NORMAL restores the normal chain if it exists. OPSD bypasses the CLIP conditioning cache, and the **Enable CLIP cache** checkbox is disabled while OPSD is active.
 
 If the adapter is missing, the node reports the expected full path before it starts sampling.
 

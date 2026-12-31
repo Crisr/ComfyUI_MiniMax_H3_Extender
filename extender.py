@@ -74,6 +74,7 @@ from .steppe_refine import (
 )
 from .prompt_bridge import MAX_PROMPTS, PROMPT_PACK_TYPE, _prompt_pack_signature
 from .reference_bridge import MAX_REFERENCE_SLOTS, REF_PACK_TYPE
+from .clip_cache_runtime import build_clip_runtime, clip_identity_changed
 from .motion_context_disk import (
     CACHE_VERSION,
     CACHE_TYPE,
@@ -2506,10 +2507,19 @@ def _make_ref2va_conditioning(
         active_audio_slots=active_audio_slots,
         audio_native_offset=audio_native_offset,
     )
-    if opsd is not None:
-        clip = opsd.prepare_clip(clip, opsd_bundle)
-    tokens = clip.tokenize(resolved_prompt, minimax_ref_items=ref_items)
-    cond = clip.encode_from_tokens_scheduled(tokens)
+    real_session = getattr(clip, "real_clip_session", None)
+    if opsd is not None and real_session is not None:
+        # OPSD changes the encoder output, so it never reads or writes the
+        # conditioning cache. Load the real encoder for this encode only.
+        with real_session() as real_clip:
+            prepared = opsd.prepare_clip(real_clip, opsd_bundle)
+            tokens = prepared.tokenize(resolved_prompt, minimax_ref_items=ref_items)
+            cond = prepared.encode_from_tokens_scheduled(tokens)
+    else:
+        if opsd is not None:
+            clip = opsd.prepare_clip(clip, opsd_bundle)
+        tokens = clip.tokenize(resolved_prompt, minimax_ref_items=ref_items)
+        cond = clip.encode_from_tokens_scheduled(tokens)
     if ref_blocks:
         blocks = (
             opsd.tag(cond, ref_blocks, opsd_bundle)
@@ -5237,7 +5247,7 @@ PROJECT_SETTING_NAMES = (
     "protection_late_step", "protection_noise_strength", "protection_noise_ease",
     "protection_noise_fade", "protection_audio_feather", "protection_late_lock_slots",
     "steppe_refine_enabled", "steppe_model", "steppe_steps", "steppe_guidance",
-    "steppe_hff",
+    "steppe_hff", "clip_cache",
 )
 
 
@@ -5557,6 +5567,14 @@ class MiniMaxH3Extender:
                 "FLOAT",
                 {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01, "tooltip": "Target high-frequency detail, 0-1. -1 = no hff, the model decides. Changing this invalidates generated clips."},
             ),
+            # Appended last so saved positional widget arrays stay valid.
+            "clip_cache": (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "tooltip": "Cache MiniMax H3 CLIP conditioning for the incoming clip socket. A hit skips the text encoder encode call. Seed, sampler, steps, LoRA, VAE and guides do not invalidate this cache.",
+                },
+            ),
         }
 
         # Audio and video references remain external sockets. Image refs continue
@@ -5788,6 +5806,7 @@ class MiniMaxH3Extender:
         steppe_steps=0,
         steppe_guidance=1.0,
         steppe_hff=-1.0,
+        clip_identity=None,
     ):
         if fl2va_model is None:
             raise ValueError(
@@ -5861,6 +5880,10 @@ class MiniMaxH3Extender:
             refine_enabled, refine_scale, refine_steps, refine_denoise, sigmas,
             upscaler=refine_upscaler, steppe=steppe_payload,
         )
+        clip_changed = bool(
+            manifest.get("segments")
+            and clip_identity_changed(manifest, clip_identity)
+        )
         if manifest.get("segments"):
             geometry_changed = bool(
                 cache_resolution is None
@@ -5868,8 +5891,12 @@ class MiniMaxH3Extender:
                 or int(cache_resolution["height"]) != int(expected_cache_height)
             )
             settings_changed = _refine_settings_changed(manifest, refine_payload)
-            if geometry_changed or settings_changed:
-                previous_cache_resolution = dict(cache_resolution) if cache_resolution else None
+            if geometry_changed or settings_changed or clip_changed:
+                previous_cache_resolution = (
+                    dict(cache_resolution)
+                    if (geometry_changed or settings_changed) and cache_resolution
+                    else None
+                )
                 data_path, manifest_path, manifest = drop_fl2va_cached_ids(
                     owner, FPS, clip_ids, clip_ids
                 )
@@ -5901,6 +5928,8 @@ class MiniMaxH3Extender:
         manifest["refine_mode"] = dict(refine_payload)
         manifest["base_resolution"] = {"width": resolved_width, "height": resolved_height}
         manifest["color_match"] = dict(color_match_spec)
+        if isinstance(clip_identity, dict):
+            manifest["clip_identity"] = dict(clip_identity)
         manifest["updated_at"] = time.time()
         _write_json_atomic(manifest_path, manifest)
         manifest, active_export_profile = _pin_full_batch_export_profile(
@@ -6472,6 +6501,7 @@ class MiniMaxH3Extender:
         steppe_steps=0,
         steppe_guidance=1.0,
         steppe_hff=-1.0,
+        clip_cache=False,
         prompt_pack=None,
         ref_pack=None,
         unique_id=None,
@@ -6573,74 +6603,82 @@ class MiniMaxH3Extender:
 
         requested_export_profile = _final_decode_profile_from_prompt(prompt, owner)
 
+        clip_runtime = build_clip_runtime(
+            clip, clip_cache and opsd_session is None, logger=_LOG
+        )
+        clip = clip_runtime.clip
+        clip_identity = clip_runtime.identity
+
         if generation_mode == "fl2va":
             return self._extend_fl2va(
-                owner=owner,
-                clips=clips,
-                active_prompt_pack_signature=active_prompt_pack_signature,
-                prompt_pack_imported=prompt_pack_imported,
-                external_prompt_pack=external_prompt_pack,
-                model=model,
-                fl2va_model=kwargs.get("fl2va_model"),
-                clip=clip,
-                vae=vae,
-                audio_vae=kwargs.get("audio_vae"),
-                run_mode=run_mode,
-                width=width,
-                height=height,
-                steps=steps,
-                sampler_name=sampler_name,
-                scheduler=scheduler,
-                denoise=denoise,
-                resolution_mode=resolution_mode,
-                megapixels=megapixels,
-                export_profile=requested_export_profile,
-                context_length=context_length,
-                audio_context_length=audio_context_length,
-                continue_existing_video=continue_existing_video,
-                continue_video_resize=continue_video_resize,
-                sigmas=external_sigmas,
-                refine_enabled=refine_enabled, refine_scale=refine_scale,
-                refine_steps=refine_steps, refine_denoise=refine_denoise,
-                refine_upscaler=refine_upscaler,
-                color_match=color_match_spec,
-                steppe_refine_enabled=steppe_refine_enabled,
-                steppe_model=steppe_model,
-                steppe_steps=steppe_steps,
-                steppe_guidance=steppe_guidance,
-                steppe_hff=steppe_hff,
-            )
+                    owner=owner,
+                    clips=clips,
+                    active_prompt_pack_signature=active_prompt_pack_signature,
+                    prompt_pack_imported=prompt_pack_imported,
+                    external_prompt_pack=external_prompt_pack,
+                    model=model,
+                    fl2va_model=kwargs.get("fl2va_model"),
+                    clip=clip,
+                    vae=vae,
+                    audio_vae=kwargs.get("audio_vae"),
+                    run_mode=run_mode,
+                    width=width,
+                    height=height,
+                    steps=steps,
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    denoise=denoise,
+                    resolution_mode=resolution_mode,
+                    megapixels=megapixels,
+                    export_profile=requested_export_profile,
+                    context_length=context_length,
+                    audio_context_length=audio_context_length,
+                    continue_existing_video=continue_existing_video,
+                    continue_video_resize=continue_video_resize,
+                    sigmas=external_sigmas,
+                    refine_enabled=refine_enabled, refine_scale=refine_scale,
+                    refine_steps=refine_steps, refine_denoise=refine_denoise,
+                    refine_upscaler=refine_upscaler,
+                    color_match=color_match_spec,
+                    steppe_refine_enabled=steppe_refine_enabled,
+                    steppe_model=steppe_model,
+                    steppe_steps=steppe_steps,
+                    steppe_guidance=steppe_guidance,
+                    steppe_hff=steppe_hff,
+                    clip_identity=clip_identity,
+                )
 
         if not motion_context:
             return _run_ref2va_independent(
-                self, owner=owner, clips=clips,
-                active_prompt_pack_signature=active_prompt_pack_signature,
-                prompt_pack_imported=prompt_pack_imported,
-                external_prompt_pack=external_prompt_pack,
-                model=model, clip=clip, vae=vae, audio_vae=kwargs.get("audio_vae"),
-                run_mode=run_mode, width=width, height=height,
-                ref_image_size=ref_image_size, steps=steps,
-                sampler_name=sampler_name, scheduler=scheduler, denoise=denoise,
-                resolution_mode=resolution_mode, megapixels=megapixels,
-                refs_json=refs_json, ref_pack=ref_pack,
-                export_profile=requested_export_profile, kwargs=kwargs,
-                context_length=context_length,
-                audio_context_length=audio_context_length,
-                continue_existing_video=continue_existing_video,
-                continue_video_resize=continue_video_resize,
-                sigmas=external_sigmas,
-                refine_enabled=refine_enabled, refine_scale=refine_scale,
-                refine_steps=refine_steps, refine_denoise=refine_denoise,
-                refine_upscaler=refine_upscaler,
-                color_match=color_match_spec,
-                steppe_refine_enabled=steppe_refine_enabled,
-                steppe_model=steppe_model,
-                steppe_steps=steppe_steps,
-                steppe_guidance=steppe_guidance,
-                steppe_hff=steppe_hff,
-                render=ref2va_render,
-                opsd=opsd_session,
-            )
+                    self, owner=owner, clips=clips,
+                    active_prompt_pack_signature=active_prompt_pack_signature,
+                    prompt_pack_imported=prompt_pack_imported,
+                    external_prompt_pack=external_prompt_pack,
+                    model=model, clip=clip, vae=vae, audio_vae=kwargs.get("audio_vae"),
+                    run_mode=run_mode, width=width, height=height,
+                    ref_image_size=ref_image_size, steps=steps,
+                    sampler_name=sampler_name, scheduler=scheduler, denoise=denoise,
+                    resolution_mode=resolution_mode, megapixels=megapixels,
+                    refs_json=refs_json, ref_pack=ref_pack,
+                    export_profile=requested_export_profile, kwargs=kwargs,
+                    context_length=context_length,
+                    audio_context_length=audio_context_length,
+                    continue_existing_video=continue_existing_video,
+                    continue_video_resize=continue_video_resize,
+                    sigmas=external_sigmas,
+                    refine_enabled=refine_enabled, refine_scale=refine_scale,
+                    refine_steps=refine_steps, refine_denoise=refine_denoise,
+                    refine_upscaler=refine_upscaler,
+                    color_match=color_match_spec,
+                    steppe_refine_enabled=steppe_refine_enabled,
+                    steppe_model=steppe_model,
+                    steppe_steps=steppe_steps,
+                    steppe_guidance=steppe_guidance,
+                    steppe_hff=steppe_hff,
+                    render=ref2va_render,
+                    opsd=opsd_session,
+                    clip_identity=clip_identity,
+                )
 
         # OPSD renders live in their own physical chain. The normal path keeps
         # its existing owner id, so old caches and projects restore unchanged.
@@ -6806,7 +6844,7 @@ class MiniMaxH3Extender:
             cache_has_segments and _refine_settings_changed(manifest, refine_payload)
         )
 
-        requested_mismatch = bool(
+        resolution_or_refine_mismatch = bool(
             cache_has_segments
             and (
                 int(cache_resolution["width"]) != int(expected_cache_width)
@@ -6814,11 +6852,17 @@ class MiniMaxH3Extender:
                 or refine_mode_changed
             )
         )
-        previous_cache_resolution = dict(cache_resolution) if requested_mismatch else None
+        clip_identity_reset = bool(
+            segments and clip_identity_changed(manifest, clip_identity)
+        )
+        requested_mismatch = resolution_or_refine_mismatch or clip_identity_reset
+        previous_cache_resolution = (
+            dict(cache_resolution) if resolution_or_refine_mismatch else None
+        )
 
         if requested_mismatch:
-            # Resolution is the one unavoidable global invalidation: latent
-            # geometry cannot be mixed inside one sequential disk chain.
+            # Resolution and encoder identity cannot be mixed inside one
+            # sequential disk chain. Restart the generated cache.
             manifest = _truncate_chain(data_path, manifest_path, manifest, 0)
             segments = []
             cache_resolution = None
@@ -6859,6 +6903,8 @@ class MiniMaxH3Extender:
         manifest["refine_mode"] = dict(refine_payload)
         manifest["base_resolution"] = {"width": resolved_width, "height": resolved_height}
         manifest["color_match"] = dict(color_match_spec)
+        if isinstance(clip_identity, dict):
+            manifest["clip_identity"] = dict(clip_identity)
         manifest["updated_at"] = time.time()
         _write_json_atomic(manifest_path, manifest)
 
@@ -7735,6 +7781,8 @@ class MiniMaxH3Extender:
                 f" | resolution changed from "
                 f"{int(previous_cache_resolution['width'])}x{int(previous_cache_resolution['height'])}: cache restarted"
             )
+        if clip_identity_reset:
+            resolution_text += " | clip encoder changed: cache restarted"
         prompt_pack_text = ""
         if external_prompt_pack is not None:
             prompt_pack_text = (

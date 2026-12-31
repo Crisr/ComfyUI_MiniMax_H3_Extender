@@ -2,6 +2,20 @@
 
 This file supplements `THIRD_PARTY_NOTICE.md`.
 
+## ComfyUI-MiniMaxH3-CLIPCached
+
+Reference:
+
+- https://github.com/Mu5hr00moO/ComfyUI-MiniMaxH3-CLIPCached
+
+Upstream license: MIT. Copyright (c) 2026 Mu5hr00moO.
+
+The `clip_cache/` package vendors the cache engine from this project. The files
+`proxy.py`, `fingerprint.py`, `embeddings.py`, `locking.py`, `store.py`,
+`serialize.py`, and `encoder_abi.py` keep the upstream MIT license. The
+Extender adds `clip_cache_runtime.py` for incoming socket identity and proxy
+setup. The original node pack is not required at runtime.
+
 ## Geiru Context Suite
 
 Reference:

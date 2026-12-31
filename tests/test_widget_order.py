@@ -26,6 +26,7 @@ APPENDED_WIDGETS = (
     "steppe_steps",
     "steppe_guidance",
     "steppe_hff",
+    "clip_cache",
 )
 
 
@@ -37,6 +38,20 @@ def required_widget_order(source: str) -> list[str]:
                 if isinstance(item, ast.FunctionDef) and item.name == "INPUT_TYPES":
                     return _required_keys(item)
     raise AssertionError(f"{NODE_CLASS}.INPUT_TYPES was not found")
+
+
+def extend_clip_is_required(source: str) -> bool:
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == NODE_CLASS:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "extend":
+                    args = item.args.args
+                    offset = len(args) - len(item.args.defaults)
+                    for index, arg in enumerate(args):
+                        if arg.arg == "clip":
+                            return index < offset
+    raise AssertionError(f"{NODE_CLASS}.extend was not found")
 
 
 def _required_keys(function: ast.FunctionDef) -> list[str]:
@@ -84,6 +99,10 @@ class WidgetOrderTests(unittest.TestCase):
                 self.order.index(LAST_LEGACY_WIDGET),
                 f"{name} must stay behind {LAST_LEGACY_WIDGET}",
             )
+
+    def test_clip_socket_is_required_for_extend(self):
+        self.assertIn("clip", self.order)
+        self.assertTrue(extend_clip_is_required(SOURCE.read_text(encoding="utf-8")))
 
     def test_steppe_refine_replaces_the_dense_refine_slot(self):
         self.assertNotIn("dense_refine_enabled", self.order)

@@ -639,6 +639,7 @@ def run(
     steppe_hff=-1.0,
     render="normal",
     opsd=None,
+    clip_identity=None,
 ):
     """Execute Ref2VA with no Motion Context and random-access clip caches."""
     from . import extender as e
@@ -715,6 +716,10 @@ def run(
         refine_enabled, refine_scale, refine_steps, refine_denoise, sigmas,
         upscaler=refine_upscaler, steppe=steppe_payload,
     )
+    clip_identity_reset = bool(
+        manifest.get("segments")
+        and e.clip_identity_changed(manifest, clip_identity)
+    )
     if manifest.get("segments"):
         geometry_changed = bool(
             cache_resolution is None
@@ -722,8 +727,12 @@ def run(
             or int(cache_resolution["height"]) != int(expected_cache_height)
         )
         settings_changed = e._refine_settings_changed(manifest, refine_payload)
-        if geometry_changed or settings_changed:
-            previous_cache_resolution = dict(cache_resolution) if cache_resolution else None
+        if geometry_changed or settings_changed or clip_identity_reset:
+            previous_cache_resolution = (
+                dict(cache_resolution)
+                if (geometry_changed or settings_changed) and cache_resolution
+                else None
+            )
             data_path, manifest_path, manifest = drop_cached_ids(
                 cache_owner, e.FPS, clip_ids, clip_ids
             )
@@ -753,6 +762,8 @@ def run(
     manifest["extender_ref_ids"] = [ref.get("id") if isinstance(ref, dict) else None for ref in refs]
     manifest["refine_mode"] = dict(refine_payload)
     manifest["base_resolution"] = {"width": resolved_width, "height": resolved_height}
+    if isinstance(clip_identity, dict):
+        manifest["clip_identity"] = dict(clip_identity)
     manifest["updated_at"] = time.time()
     d._write_json_atomic(manifest_path, manifest)
 
@@ -1285,6 +1296,8 @@ def run(
             f" | resolution changed from {int(previous_cache_resolution['width'])}x"
             f"{int(previous_cache_resolution['height'])}: independent cache restarted"
         )
+    if clip_identity_reset:
+        resolution_text += " | clip encoder changed: independent cache restarted"
 
     prompt_pack_text = ""
     if external_prompt_pack is not None:

@@ -28,6 +28,9 @@ const NODE_MIN_WIDTH = CLIP_WINDOW * CLIP_CARD_MIN_WIDTH + (CLIP_WINDOW - 1) * C
 const BOTTOM_PAD = 16;
 // The native card scrollbar is hidden; CLIP_FOOTER_HEIGHT owns that space.
 const CARD_SCROLLBAR_SPACE = 0;
+const CLIP_CACHE_ROW_HEIGHT = 24;
+const CLIP_CACHE_ROW_GAP = 7;
+const CLIP_CACHE_EXTRA = CLIP_CACHE_ROW_HEIGHT + CLIP_CACHE_ROW_GAP;
 
 function clipWindowWidth() {
     // Fallback width before the node has been measured.
@@ -137,7 +140,7 @@ function uiMinHeightForState(state) {
     const refineExtra = upscalePanelExtra(state);
     return Math.max(
         UI_MIN_HEIGHT,
-        55 + refineExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE + CLIP_FOOTER_HEIGHT,
+        55 + CLIP_CACHE_EXTRA + refineExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE + CLIP_FOOTER_HEIGHT,
     );
 }
 
@@ -172,6 +175,7 @@ const PROJECT_WIDGETS = [
     "steppe_steps",
     "steppe_guidance",
     "steppe_hff",
+    "clip_cache",
     "context_protection",
     "protection_keystone",
     "protection_capstone",
@@ -292,6 +296,11 @@ function renderButtonLabel(render) {
 
 function renderButtonEnabled(mode) {
     return String(mode ?? "ref2va").trim().toLowerCase() !== "fl2va";
+}
+
+function clipCacheUnavailable(runtime) {
+    const mode = String(runtime?.state?.generation_mode || "ref2va").trim().toLowerCase();
+    return mode !== "fl2va" && normalizeRef2vaRender(runtime?.state?.ref2va_render) === "opsd";
 }
 
 // Validation and reference semantics are user-controlled. The Extender never
@@ -2377,6 +2386,8 @@ function wrapResolutionWidgetCallbacks(node, runtime) {
         .lg-node-widget:has([name="steppe_guidance"]),
         .lg-node-widget:has([aria-label="steppe_hff"]),
         .lg-node-widget:has([name="steppe_hff"]),
+        .lg-node-widget:has([aria-label="clip_cache"]),
+        .lg-node-widget:has([name="clip_cache"]),
         .lg-node-widget:has([aria-label="reserved_float"]),
         .lg-node-widget:has([name="reserved_float"]),
         .lg-node-widget:has([aria-label="reserved_choice"]),
@@ -2672,6 +2683,19 @@ function seedProtectionWidgets(node) {
         if (current !== undefined && current !== null && current !== "") continue;
         setWidgetValue(node, name, value);
     }
+}
+
+function seedClipCacheWidget(node) {
+    // Workflows saved before this widget existed arrive with no value.
+    const widget = getWidget(node, "clip_cache");
+    if (!widget) return;
+    const current = widget.value;
+    if (current === undefined || current === null || current === "") {
+        setWidgetValue(node, "clip_cache", false);
+        return;
+    }
+    const normalized = boolValue(current, false);
+    if (normalized !== current) setWidgetValue(node, "clip_cache", normalized);
 }
 
 // ComfyUI restores `widgets_values` by position. A workflow saved while this
@@ -6481,6 +6505,8 @@ function render(node, runtime) {
     // ComfyUI's configure() writes widget values after buildUi, so repair again
     // here: every render path then hands the graph a valid value set.
     repairProtectionWidgetValues(node);
+    seedClipCacheWidget(node);
+    runtime.syncClipCacheControl?.();
     // render() rebuilds every card. Capture textarea-local UI state first so
     // long prompts do not jump back to the top after progress/status updates.
     capturePromptUiState(runtime);
@@ -7993,7 +8019,7 @@ function syncDomHeight(node, runtime, forceMin = false, retry = 0) {
         const actualH = Number(node.size?.[1] || h);
         const available = Math.max(uiMinH, actualH - y - BOTTOM_PAD);
         runtime.root.style.height = `${available}px`;
-        runtime.cards.style.height = `${Math.max(340, available - 55 - upscalePanelExtra(runtime.state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
+        runtime.cards.style.height = `${Math.max(340, available - 55 - CLIP_CACHE_EXTRA - upscalePanelExtra(runtime.state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
         runtime.cards.style.flex = "0 0 auto";
         runtime.cards.style.minHeight = "";
         layoutClipCards(runtime);
@@ -8110,6 +8136,7 @@ function buildUi(node) {
     const steppeStepsWidget = getWidget(node, "steppe_steps") || { name: "steppe_steps", value: 0 };
     const steppeGuidanceWidget = getWidget(node, "steppe_guidance") || { name: "steppe_guidance", value: 1.0 };
     const steppeHffWidget = getWidget(node, "steppe_hff") || { name: "steppe_hff", value: -1.0 };
+    const clipCacheWidget = getWidget(node, "clip_cache") || { name: "clip_cache", value: false };
     const reservedFloatWidget = getWidget(node, "reserved_float");
     const reservedChoiceWidget = getWidget(node, "reserved_choice");
     const reservedIntWidget = getWidget(node, "reserved_int");
@@ -8131,6 +8158,7 @@ function buildUi(node) {
     if (getWidget(node, "steppe_steps")) hideNativeWidget(node, steppeStepsWidget);
     if (getWidget(node, "steppe_guidance")) hideNativeWidget(node, steppeGuidanceWidget);
     if (getWidget(node, "steppe_hff")) hideNativeWidget(node, steppeHffWidget);
+    if (getWidget(node, "clip_cache")) hideNativeWidget(node, clipCacheWidget);
     if (reservedFloatWidget) hideNativeWidget(node, reservedFloatWidget);
     if (reservedChoiceWidget) hideNativeWidget(node, reservedChoiceWidget);
     if (reservedIntWidget) hideNativeWidget(node, reservedIntWidget);
@@ -8140,6 +8168,7 @@ function buildUi(node) {
     // the space row would render empty instead of LAB. Seed the defaults here,
     // at node construction; the mode sync then pushes them into the Vue store.
     seedColorMatchWidgets(node);
+    seedClipCacheWidget(node);
     repairProtectionWidgetValues(node);
     seedProtectionWidgets(node);
     console.info(
@@ -8769,6 +8798,54 @@ function buildUi(node) {
         projectFileInput,
     );
 
+    const clipCacheRow = document.createElement("div");
+    clipCacheRow.dataset.h3ClipCacheRow = "1";
+    clipCacheRow.style.display = "flex";
+    clipCacheRow.style.alignItems = "center";
+    clipCacheRow.style.gap = "6px";
+    clipCacheRow.style.minWidth = "0";
+    clipCacheRow.style.height = `${CLIP_CACHE_ROW_HEIGHT}px`;
+    clipCacheRow.style.flex = `0 0 ${CLIP_CACHE_ROW_HEIGHT}px`;
+    clipCacheRow.style.marginBottom = `${CLIP_CACHE_ROW_GAP}px`;
+
+    const clipCacheLabel = document.createElement("label");
+    clipCacheLabel.style.display = "inline-flex";
+    clipCacheLabel.style.alignItems = "center";
+    clipCacheLabel.style.gap = "6px";
+    clipCacheLabel.style.fontSize = "11px";
+    clipCacheLabel.style.fontWeight = "600";
+    clipCacheLabel.style.whiteSpace = "nowrap";
+    clipCacheLabel.style.cursor = "default";
+    clipCacheLabel.title = "Cache MiniMax H3 CLIP conditioning for the incoming clip socket. A hit skips the text encoder encode call.";
+    const clipCacheInput = document.createElement("input");
+    clipCacheInput.type = "checkbox";
+    clipCacheInput.checked = boolValue(clipCacheWidget.value, false);
+    clipCacheInput.style.margin = "0";
+    const clipCacheText = document.createElement("span");
+    clipCacheText.textContent = "Enable CLIP cache";
+    clipCacheLabel.append(clipCacheInput, clipCacheText);
+
+    clipCacheInput.addEventListener("change", () => {
+        const value = Boolean(clipCacheInput.checked);
+        clipCacheWidget.value = value;
+        setWidgetValue(node, "clip_cache", value);
+        syncClipCacheControl();
+    });
+    clipCacheRow.append(clipCacheLabel);
+
+    function syncClipCacheControl() {
+        const busy = projectBusy(runtime);
+        const unavailable = clipCacheUnavailable(runtime);
+        const disabled = busy || unavailable;
+        clipCacheInput.checked = boolValue(clipCacheWidget?.value, false);
+        clipCacheInput.disabled = disabled;
+        clipCacheLabel.style.opacity = disabled ? ".55" : "1";
+        clipCacheLabel.style.cursor = disabled ? "not-allowed" : "default";
+        clipCacheLabel.title = unavailable
+            ? "CLIP cache is available only when RENDER is NORMAL. Switch RENDER from OPSD to NORMAL to enable it."
+            : "Cache MiniMax H3 CLIP conditioning for the incoming clip socket. A hit skips the text encoder encode call.";
+    }
+
     const refFileInput = document.createElement("input");
     refFileInput.type = "file";
     refFileInput.accept = "image/*,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff";
@@ -8825,7 +8902,7 @@ function buildUi(node) {
     cards.style.scrollbarWidth = "none";
     cards.style.boxSizing = "border-box";
     cards.style.scrollBehavior = "smooth";
-    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - upscalePanelExtra(state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
+    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - CLIP_CACHE_EXTRA - upscalePanelExtra(state) - REF_SECTION_HEIGHT - CLIP_FOOTER_HEIGHT)}px`;
     cards.style.minHeight = `${cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE}px`;
     // Chromium ignores scrollbar-width, so inject the WebKit rule once.
     if (document.head && !document.getElementById("h3-extender-cards-style")) {
@@ -8888,7 +8965,7 @@ function buildUi(node) {
     clipNumber.style.borderRadius = "8px";
     clipFooter.append(clipTrack, clipNumber);
 
-    root.append(toolbar, refinePanel, steppeRefinePanel, refsSection, cards, clipFooter, refFileInput, frameFileInput);
+    root.append(toolbar, clipCacheRow, refinePanel, steppeRefinePanel, refsSection, cards, clipFooter, refFileInput, frameFileInput);
 
     const restoredValidatedPrefix = validatedPrefixFromState(state);
     const runtime = {
@@ -8926,6 +9003,11 @@ function buildUi(node) {
         generationModeWidget,
         motionContextWidget,
         ref2vaRenderWidget,
+        clipCacheWidget,
+        clipCacheRow,
+        clipCacheLabel,
+        clipCacheInput,
+        syncClipCacheControl,
         refineEnabledWidget,
         refineScaleWidget,
         refineStepsWidget,
@@ -9180,6 +9262,7 @@ function buildUi(node) {
         // This runs after LGraphNode.configure() restored the native values and
         // before ComfyUI can queue a prompt with them.
         repairProtectionWidgetValues(this);
+        seedClipCacheWidget(this);
 
         // Keep only the legacy resolution migration here. Native ComfyUI
         // configure() already restored clips_json/refs_json/generation_mode by
