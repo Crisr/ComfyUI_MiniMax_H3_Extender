@@ -640,6 +640,7 @@ def run(
     render="normal",
     opsd=None,
     clip_identity=None,
+    liteca=False,
 ):
     """Execute Ref2VA with no Motion Context and random-access clip caches."""
     from . import extender as e
@@ -1140,6 +1141,7 @@ def run(
             int(steps),
             float(denoise),
             sigmas=sample_sigmas,
+            liteca=liteca,
         )
         if refine_enabled:
             first_pass = sampled
@@ -1156,6 +1158,7 @@ def run(
                 steppe_settings=steppe_payload,
                 external_sigmas=sigmas, motion=None, previous_refined_proxy=None,
                 opsd=opsd, opsd_bundle=opsd_bundle,
+                liteca=liteca,
             )
             del first_pass
 

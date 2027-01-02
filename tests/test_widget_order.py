@@ -27,6 +27,7 @@ APPENDED_WIDGETS = (
     "steppe_guidance",
     "steppe_hff",
     "clip_cache",
+    "liteca",
 )
 
 

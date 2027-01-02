@@ -75,6 +75,7 @@ from .steppe_refine import (
 from .prompt_bridge import MAX_PROMPTS, PROMPT_PACK_TYPE, _prompt_pack_signature
 from .reference_bridge import MAX_REFERENCE_SLOTS, REF_PACK_TYPE
 from .clip_cache_runtime import build_clip_runtime, clip_identity_changed
+from .liteca_runtime import apply_liteca_to_model as _apply_liteca
 from .motion_context_disk import (
     CACHE_VERSION,
     CACHE_TYPE,
@@ -2620,7 +2621,11 @@ def _sample_h3(
     sigmas=None,
     protection=None,
     vram_tag: str = "",
+    liteca: bool = False,
 ):
+    if liteca:
+        # Apply to the final sampling model so LiteCa wraps every earlier block patch.
+        model = _apply_liteca(model)
     guider = _BasicGuider(model)
     guider.set_conds(conditioning)
     sampler = comfy.samplers.sampler_object(str(sampler_name))
@@ -2884,7 +2889,7 @@ def _refine_ref2va_sample(
     protection_anchor_latent=None,
     protection_source_id=None, protection_source_index=None,
     refine_upscaler="learned", steppe_settings=None,
-    opsd=None, opsd_bundle=None,
+    opsd=None, opsd_bundle=None, liteca=False,
 ):
     """Direct upscale+refine; returns the sole final sample and refine trim."""
     if steppe_settings is not None:
@@ -2998,6 +3003,7 @@ def _refine_ref2va_sample(
         int(refine_steps), float(refine_denoise), sigmas=refine_sigmas,
         protection=protection_plan,
         vram_tag="refine ref2va",
+        liteca=liteca,
     )
     refined = preserve_first_pass_audio(refined, first_audio)
     return refined, refine_trim, out_w, out_h
@@ -3007,7 +3013,7 @@ def _refine_fl2va_sample(
     *, owner, clip_index, clip_count, sampled, clip_model, clip_text_encoder, vae,
     prompt, frame_count, first_frame, last_frame, guide_frames, seed,
     sampler_name, scheduler, refine_scale, refine_steps, refine_denoise, external_sigmas,
-    refine_upscaler="learned", steppe_settings=None,
+    refine_upscaler="learned", steppe_settings=None, liteca=False,
 ):
     if steppe_settings is not None:
         _refine_progress(
@@ -3042,6 +3048,7 @@ def _refine_fl2va_sample(
         clip_model, refine_positive, up_latent, seed, sampler_name, scheduler,
         int(refine_steps), float(refine_denoise), sigmas=refine_sigmas,
         vram_tag="refine fl2va",
+        liteca=liteca,
     )
     return preserve_first_pass_audio(refined, first_audio), out_w, out_h
 
@@ -5247,7 +5254,7 @@ PROJECT_SETTING_NAMES = (
     "protection_late_step", "protection_noise_strength", "protection_noise_ease",
     "protection_noise_fade", "protection_audio_feather", "protection_late_lock_slots",
     "steppe_refine_enabled", "steppe_model", "steppe_steps", "steppe_guidance",
-    "steppe_hff", "clip_cache",
+    "steppe_hff", "clip_cache", "liteca",
 )
 
 
@@ -5575,6 +5582,13 @@ class MiniMaxH3Extender:
                     "tooltip": "Cache MiniMax H3 CLIP conditioning for the incoming clip socket. A hit skips the text encoder encode call. Seed, sampler, steps, LoRA, VAE and guides do not invalidate this cache.",
                 },
             ),
+            "liteca": (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "tooltip": "Accelerate H3 sampling with LiteCa feature caching. Runs the balanced schedule and rebuilds skipped steps from cached features. Applied after LoRA and other model patches.",
+                },
+            ),
         }
 
         # Audio and video references remain external sockets. Image refs continue
@@ -5807,6 +5821,7 @@ class MiniMaxH3Extender:
         steppe_guidance=1.0,
         steppe_hff=-1.0,
         clip_identity=None,
+        liteca=False,
     ):
         if fl2va_model is None:
             raise ValueError(
@@ -6200,6 +6215,7 @@ class MiniMaxH3Extender:
                 clip_model, positive, latent, cfg["seed"],
                 str(sampler_name), str(scheduler), int(steps), float(denoise),
                 sigmas=sample_sigmas,
+                liteca=liteca,
             )
             if refine_enabled:
                 first_pass = sampled
@@ -6213,6 +6229,7 @@ class MiniMaxH3Extender:
                     refine_upscaler=refine_upscaler,
                     steppe_settings=steppe_payload,
                     external_sigmas=sigmas,
+                    liteca=liteca,
                 )
                 del first_pass
             (
@@ -6502,6 +6519,7 @@ class MiniMaxH3Extender:
         steppe_guidance=1.0,
         steppe_hff=-1.0,
         clip_cache=False,
+        liteca=False,
         prompt_pack=None,
         ref_pack=None,
         unique_id=None,
@@ -6646,6 +6664,7 @@ class MiniMaxH3Extender:
                     steppe_guidance=steppe_guidance,
                     steppe_hff=steppe_hff,
                     clip_identity=clip_identity,
+                    liteca=liteca,
                 )
 
         if not motion_context:
@@ -6678,6 +6697,7 @@ class MiniMaxH3Extender:
                     render=ref2va_render,
                     opsd=opsd_session,
                     clip_identity=clip_identity,
+                    liteca=liteca,
                 )
 
         # OPSD renders live in their own physical chain. The normal path keeps
@@ -7574,6 +7594,7 @@ class MiniMaxH3Extender:
                 sigmas=sample_sigmas,
                 protection=protection_plan,
                 vram_tag="first pass",
+                liteca=liteca,
             )
             if base_sample_model is not clip_model:
                 del base_sample_model
@@ -7594,6 +7615,7 @@ class MiniMaxH3Extender:
                     steppe_settings=steppe_payload,
                     external_sigmas=external_sigmas, motion=(motion if clip_motion else None),
                     previous_refined_proxy=(previous_proxy if clip_motion else None),
+                    liteca=liteca,
                     context_length=context_length, audio_context_length=audio_context_length,
                     protection_source_latent=(
                         protection_source_latent if protection_active else None

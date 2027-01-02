@@ -176,6 +176,7 @@ const PROJECT_WIDGETS = [
     "steppe_guidance",
     "steppe_hff",
     "clip_cache",
+    "liteca",
     "context_protection",
     "protection_keystone",
     "protection_capstone",
@@ -2388,6 +2389,8 @@ function wrapResolutionWidgetCallbacks(node, runtime) {
         .lg-node-widget:has([name="steppe_hff"]),
         .lg-node-widget:has([aria-label="clip_cache"]),
         .lg-node-widget:has([name="clip_cache"]),
+        .lg-node-widget:has([aria-label="liteca"]),
+        .lg-node-widget:has([name="liteca"]),
         .lg-node-widget:has([aria-label="reserved_float"]),
         .lg-node-widget:has([name="reserved_float"]),
         .lg-node-widget:has([aria-label="reserved_choice"]),
@@ -2696,6 +2699,19 @@ function seedClipCacheWidget(node) {
     }
     const normalized = boolValue(current, false);
     if (normalized !== current) setWidgetValue(node, "clip_cache", normalized);
+}
+
+function seedLitecaWidget(node) {
+    // Older workflows have no value for this appended toggle. Seed it off.
+    const widget = getWidget(node, "liteca");
+    if (!widget) return;
+    const current = widget.value;
+    if (current === undefined || current === null || current === "") {
+        setWidgetValue(node, "liteca", false);
+        return;
+    }
+    const normalized = boolValue(current, false);
+    if (normalized !== current) setWidgetValue(node, "liteca", normalized);
 }
 
 // ComfyUI restores `widgets_values` by position. A workflow saved while this
@@ -6506,7 +6522,9 @@ function render(node, runtime) {
     // here: every render path then hands the graph a valid value set.
     repairProtectionWidgetValues(node);
     seedClipCacheWidget(node);
+    seedLitecaWidget(node);
     runtime.syncClipCacheControl?.();
+    runtime.syncLitecaControl?.();
     // render() rebuilds every card. Capture textarea-local UI state first so
     // long prompts do not jump back to the top after progress/status updates.
     capturePromptUiState(runtime);
@@ -8137,6 +8155,7 @@ function buildUi(node) {
     const steppeGuidanceWidget = getWidget(node, "steppe_guidance") || { name: "steppe_guidance", value: 1.0 };
     const steppeHffWidget = getWidget(node, "steppe_hff") || { name: "steppe_hff", value: -1.0 };
     const clipCacheWidget = getWidget(node, "clip_cache") || { name: "clip_cache", value: false };
+    const litecaWidget = getWidget(node, "liteca") || { name: "liteca", value: false };
     const reservedFloatWidget = getWidget(node, "reserved_float");
     const reservedChoiceWidget = getWidget(node, "reserved_choice");
     const reservedIntWidget = getWidget(node, "reserved_int");
@@ -8159,6 +8178,7 @@ function buildUi(node) {
     if (getWidget(node, "steppe_guidance")) hideNativeWidget(node, steppeGuidanceWidget);
     if (getWidget(node, "steppe_hff")) hideNativeWidget(node, steppeHffWidget);
     if (getWidget(node, "clip_cache")) hideNativeWidget(node, clipCacheWidget);
+    if (getWidget(node, "liteca")) hideNativeWidget(node, litecaWidget);
     if (reservedFloatWidget) hideNativeWidget(node, reservedFloatWidget);
     if (reservedChoiceWidget) hideNativeWidget(node, reservedChoiceWidget);
     if (reservedIntWidget) hideNativeWidget(node, reservedIntWidget);
@@ -8169,6 +8189,7 @@ function buildUi(node) {
     // at node construction; the mode sync then pushes them into the Vue store.
     seedColorMatchWidgets(node);
     seedClipCacheWidget(node);
+    seedLitecaWidget(node);
     repairProtectionWidgetValues(node);
     seedProtectionWidgets(node);
     console.info(
@@ -8802,7 +8823,7 @@ function buildUi(node) {
     clipCacheRow.dataset.h3ClipCacheRow = "1";
     clipCacheRow.style.display = "flex";
     clipCacheRow.style.alignItems = "center";
-    clipCacheRow.style.gap = "6px";
+    clipCacheRow.style.gap = "14px";
     clipCacheRow.style.minWidth = "0";
     clipCacheRow.style.height = `${CLIP_CACHE_ROW_HEIGHT}px`;
     clipCacheRow.style.flex = `0 0 ${CLIP_CACHE_ROW_HEIGHT}px`;
@@ -8831,7 +8852,30 @@ function buildUi(node) {
         setWidgetValue(node, "clip_cache", value);
         syncClipCacheControl();
     });
-    clipCacheRow.append(clipCacheLabel);
+    const litecaLabel = document.createElement("label");
+    litecaLabel.style.display = "inline-flex";
+    litecaLabel.style.alignItems = "center";
+    litecaLabel.style.gap = "6px";
+    litecaLabel.style.fontSize = "11px";
+    litecaLabel.style.fontWeight = "600";
+    litecaLabel.style.whiteSpace = "nowrap";
+    litecaLabel.style.cursor = "default";
+    litecaLabel.title = "Accelerate H3 sampling with LiteCa feature caching. Runs the balanced schedule after model patches.";
+    const litecaInput = document.createElement("input");
+    litecaInput.type = "checkbox";
+    litecaInput.checked = boolValue(litecaWidget.value, false);
+    litecaInput.style.margin = "0";
+    const litecaText = document.createElement("span");
+    litecaText.textContent = "Enable LiteCa";
+    litecaLabel.append(litecaInput, litecaText);
+
+    litecaInput.addEventListener("change", () => {
+        const value = Boolean(litecaInput.checked);
+        litecaWidget.value = value;
+        setWidgetValue(node, "liteca", value);
+        syncLitecaControl();
+    });
+    clipCacheRow.append(clipCacheLabel, litecaLabel);
 
     function syncClipCacheControl() {
         const busy = projectBusy(runtime);
@@ -8844,6 +8888,16 @@ function buildUi(node) {
         clipCacheLabel.title = unavailable
             ? "CLIP cache is available only when RENDER is NORMAL. Switch RENDER from OPSD to NORMAL to enable it."
             : "Cache MiniMax H3 CLIP conditioning for the incoming clip socket. A hit skips the text encoder encode call.";
+    }
+
+    function syncLitecaControl() {
+        const busy = projectBusy(runtime);
+        const disabled = busy;
+        litecaInput.checked = boolValue(litecaWidget?.value, false);
+        litecaInput.disabled = disabled;
+        litecaLabel.style.opacity = disabled ? ".55" : "1";
+        litecaLabel.style.cursor = disabled ? "not-allowed" : "default";
+        litecaLabel.title = "Accelerate H3 sampling with LiteCa feature caching. Runs the balanced schedule after model patches.";
     }
 
     const refFileInput = document.createElement("input");
@@ -9008,6 +9062,10 @@ function buildUi(node) {
         clipCacheLabel,
         clipCacheInput,
         syncClipCacheControl,
+        litecaWidget,
+        litecaLabel,
+        litecaInput,
+        syncLitecaControl,
         refineEnabledWidget,
         refineScaleWidget,
         refineStepsWidget,
@@ -9263,6 +9321,7 @@ function buildUi(node) {
         // before ComfyUI can queue a prompt with them.
         repairProtectionWidgetValues(this);
         seedClipCacheWidget(this);
+        seedLitecaWidget(this);
 
         // Keep only the legacy resolution migration here. Native ComfyUI
         // configure() already restored clips_json/refs_json/generation_mode by

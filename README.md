@@ -29,6 +29,19 @@ The Extender can cache MiniMax H3 CLIP conditioning on disk for the CLIP input w
 
 ---
 
+### New: LiteCa feature cache toggle
+
+The Extender can accelerate MiniMax H3 sampling with LiteCa feature caching. Use the **Enable LiteCa** checkbox beside **Enable CLIP cache**. It is off by default, and old workflows restore it as off.
+
+- LiteCa applies inside the Extender after per-clip LoRA, OPSD, protection, and other model patches. It runs on the final model for each sampling call, including refine passes.
+- The Extender uses the LiteCa `balanced` speed preset. It runs a warmup, caches full-step features, and forecasts skipped steps from the cached features.
+- LiteCa works in FL2VA, Ref2VA Motion ON, and Ref2VA Motion OFF. It remains available in RENDER: OPSD.
+- Changing this checkbox does not preserve identical output. Compare renders with LiteCa off and on before you use it for final output.
+- The engine is vendored under `liteca/` with its Apache-2.0 license and NOTICE. No separate LiteCa node pack is required at runtime, and no new dependencies are needed.
+- Use one LiteCa layer per sampling run. The Extender handles this internally and does not require a LiteCa node in the workflow.
+
+---
+
 ### 🚀 New: CodecOPSD render path (optional)
 
 Ref2VA can now render through **CodecOPSD** instead of the standard sampling path.
@@ -42,7 +55,7 @@ OPSD prunes reference tokens with the CodecOPSD adapter before sampling, so refe
 
 - OPSD clips use a separate cache chain. Both chains stay on disk. Switching back to NORMAL restores the normal chain if one exists. Clips from one path are never reused by the other.
 - Switching the render path clears validation in memory, because the output changes. The target chain restores its own validation state.
-- OPSD bypasses the CLIP conditioning cache. The **Enable CLIP cache** checkbox is disabled while RENDER is OPSD.
+- OPSD bypasses the CLIP conditioning cache. The **Enable CLIP cache** checkbox is disabled while RENDER is OPSD. **Enable LiteCa** stays available.
 - The adapter settings are fixed: `codecopsd_minimax_h3_ref2va.safetensors`, strength `1.0`, video drop `0.70`, Qwen prune on, image prune on.
 - If the adapter file or the CodecOPSD node pack is missing, the run stops before sampling with a message that names the expected file.
 
@@ -776,9 +789,20 @@ Ref2VA can render through CodecOPSD. This path is optional. NORMAL stays the def
 3. Restart ComfyUI.
 4. In the Extender, select REF2VA, then click **RENDER: NORMAL** to switch to **RENDER: OPSD**.
 
-OPSD keeps its own clip cache chain beside the normal chain. Switching back to NORMAL restores the normal chain if it exists. OPSD bypasses the CLIP conditioning cache, and the **Enable CLIP cache** checkbox is disabled while OPSD is active.
+OPSD keeps its own clip cache chain beside the normal chain. Switching back to NORMAL restores the normal chain if it exists. OPSD bypasses the CLIP conditioning cache, so the **Enable CLIP cache** checkbox is disabled while OPSD is active. **Enable LiteCa** stays available.
 
 If the adapter is missing, the node reports the expected full path before it starts sampling.
+
+### Optional: LiteCa feature cache
+
+LiteCa is included in this fork. It does not need a separate node pack.
+
+1. Connect the H3 model, CLIP, and references as usual.
+2. Enable **Enable LiteCa** beside **Enable CLIP cache**.
+3. Run the workflow. LiteCa applies after all Extender model patches.
+4. Compare a render with LiteCa off and on before final output.
+
+LiteCa uses the vendored `balanced` schedule. It is available in RENDER: NORMAL and RENDER: OPSD.
 
 ### ℹ️ About the old Disk Join nodes
 
